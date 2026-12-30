@@ -2083,9 +2083,7 @@ Invoke-Expression $script
           { status: 200 }
         );
         if (traffic.duplicate) {
-          // 重复样本也刷新在线时间，避免重试期间被误判离线；只写一列。
-          ctx.waitUntil(env.DB.prepare('UPDATE servers SET last_updated = ? WHERE id = ?')
-            .bind(Date.now(), id).run().catch(() => {}));
+          // 重复/迟到样本不刷新在线时间，避免旧样本重放假装在线。
           return updateResponse();
         }
         const nowMs = Date.now();
