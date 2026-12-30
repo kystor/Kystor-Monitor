@@ -3,6 +3,7 @@ on:
   push:
     branches: [main, 'codex/**']
     paths:
+      - 'VERSION'
       - 'agent-go/**'
       - 'src/**'
       - 'test/**'
