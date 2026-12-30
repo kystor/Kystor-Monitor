@@ -259,7 +259,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0, internalCron 
       if (cfgCache && Date.now() - cfgCache.at < CONFIG_TTL_MS) {
         Object.assign(sys, cfgCache.sys);
       } else {
-        const { results } = await env.DB.prepare('SELECT key, value FROM settings').all();
+        const { results } = await env.DB.prepare("SELECT key, CASE WHEN key='custom_bg' AND length(value)>2000 THEN 'data:image/embedded' ELSE value END AS value FROM settings").all();
         if (results && results.length > 0) results.forEach(r => sys[r.key] = r.value);
         globalThis.__cfgCache = { at: Date.now(), identity, sys: { ...sys } };
       }
@@ -776,9 +776,20 @@ async function handleRequest(request, env, ctx, updateAttempt = 0, internalCron 
     if (currentThemeObj.has_custom_css || currentThemeObj.id === 'theme6') themeOverrides += `\n${sys.custom_css || ''}`;
 
     const themeStyles = `${UI_STYLES}
-      ${sys.custom_bg ? `body { background: url('${sys.custom_bg}') center / cover fixed; }` : ''}
+      ${sys.custom_bg ? `body { background: url('${sys.custom_bg === 'data:image/embedded' ? '/api/wallpaper' : sys.custom_bg}') center / cover fixed; }` : ''}
       ${themeOverrides}
     `;
+
+    if (request.method === 'GET' && url.pathname === '/api/wallpaper') {
+      const row = await env.DB.prepare("SELECT value FROM settings WHERE key='custom_bg'").first();
+      const v = row && row.value || '';
+      const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(v);
+      if (!m) return new Response('Not Found', { status: 404 });
+      const bin = atob(m[2].replace(/\s/g, ''));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Response(bytes, { headers: { 'Content-Type': m[1], 'Cache-Control': 'public, max-age=86400' } });
+    }
 
     // ==========================================
     // 内部排行 API (/api/rank)
@@ -1101,7 +1112,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0, internalCron 
       if (request.headers.get('Origin') && request.headers.get('Origin') !== url.origin) return jsonOut({ error: '请从本站后台提交' }, 403);
       if (!(await checkAuth())) return authResponse(sys.admin_title);
       try {
-        const parsedAdmin = await readJsonBody(request, 3_500_000);
+        const parsedAdmin = await readJsonBody(request, 25_000_000);
         if (parsedAdmin.error) return jsonOut({ error: parsedAdmin.error === 'too_large' ? '请求过大' : '请求格式错误' }, parsedAdmin.error === 'too_large' ? 413 : 400);
         const data = parsedAdmin.data;
         if (data.action === 'change_login') {
@@ -1126,6 +1137,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0, internalCron 
               });
             }
           }
+          if (!data.settings.custom_bg && sys.custom_bg === 'data:image/embedded') delete data.settings.custom_bg;
           const settingEntries = Object.entries(data.settings);
           if (settingEntries.length) {
             await env.DB.batch(settingEntries.map(([k, v]) =>
@@ -1331,11 +1343,11 @@ async function handleRequest(request, env, ctx, updateAttempt = 0, internalCron 
               <div class="form-group">
                 <label> 自定义背景图片 (上传或填URL，作为工作区背景)</label>
                 <div style="display:flex; gap:8px;">
-                   <input type="text" id="cfg_custom_bg" value="${escapeHtml(sys.custom_bg || '')}" placeholder="粘贴图片 URL 或 点击上传" style="flex:1;">
+                   <input type="text" id="cfg_custom_bg" value="${escapeHtml(sys.custom_bg === 'data:image/embedded' ? '' : (sys.custom_bg || ''))}" placeholder="已上传壁纸（单独加载）或粘贴图片 URL" style="flex:1;">
                    <input type="file" id="bg_file" accept="image/*" style="display:none;" onchange="uploadBg(this)">
                    <button class="btn btn-gray" onclick="document.getElementById('bg_file').click()"> 本地上传</button>
                 </div>
-                <img id="bg_preview" src="${escapeHtml(sys.custom_bg || '')}" style="max-height: 120px; margin-top: 10px; border-radius: 6px; box-shadow: 0 2px 5px rgba(0,0,0,0.2); display: ${sys.custom_bg ? 'block' : 'none'}; object-fit: cover;">
+                <img id="bg_preview" src="${escapeHtml(sys.custom_bg === 'data:image/embedded' ? '/api/wallpaper' : (sys.custom_bg || ''))}" style="max-height: 120px; margin-top: 10px; border-radius: 6px; box-shadow: 0 2px 5px rgba(0,0,0,0.2); display: ${sys.custom_bg ? 'block' : 'none'}; object-fit: cover;">
               </div>
               <div class="form-group">
                 <label for="cfg_site_title">前台看板标题</label> <input type="text" id="cfg_site_title" value="${escapeHtml(sys.site_title)}">

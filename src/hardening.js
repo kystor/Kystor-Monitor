@@ -14,7 +14,7 @@ export const SETTINGS_WHITELIST = new Set([
 ]);
 
 const SETTING_CAPS = {
-  custom_bg: 3_000_000, custom_css: 100_000, custom_head: 100_000,
+  custom_bg: 20_000_000, custom_css: 100_000, custom_head: 100_000,
   custom_script: 100_000, popup_content: 50_000, seed_nodes: 4_000,
   tg_bot_token: 256, tg_chat_id: 64, site_title: 200, admin_title: 200,
   admin_path: 100, asset_currency: 16, theme: 64,
