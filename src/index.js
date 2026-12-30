@@ -1840,7 +1840,7 @@ function Get-HttpPing {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     try {
         $req = [System.Net.WebRequest]::Create("http://" + $node)
-        $req.Timeout = 2000; $req.Method = "HEAD"
+        $req.Timeout = 2000; $req.Method = "HEAD"; $req.AllowAutoRedirect = $false
         $res = $req.GetResponse(); $res.Close()
         $sw.Stop()
         return [math]::Round($sw.Elapsed.TotalMilliseconds)
