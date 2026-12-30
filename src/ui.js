@@ -221,6 +221,19 @@ tr.row-offline td:not(:first-child){filter:saturate(.3);opacity:.68}
 .admin-search{display:grid;gap:6px;max-width:400px;color:var(--ui-muted);font-size:12px;margin:16px 0}
 .inline-feedback{background:var(--ui-bad-bg);border:1px solid var(--ui-bad-line);color:var(--ui-bad);padding:12px 16px;border-radius:8px}
 .inline-feedback.is-success{background:var(--ui-good-bg);border-color:var(--ui-good-line);color:var(--ui-good)}
+.toast-stack{position:fixed;top:20px;right:20px;z-index:2000;display:grid;gap:10px;justify-items:end;pointer-events:none}
+.toast{pointer-events:auto;display:flex;align-items:center;gap:10px;max-width:min(92vw,420px);padding:12px 14px;background:var(--ui-surface);backdrop-filter:var(--ui-glass-filter);-webkit-backdrop-filter:var(--ui-glass-filter);border:1px solid var(--ui-good-line);border-radius:14px;box-shadow:0 18px 44px -14px rgba(0,0,0,.45),inset 0 1px 0 rgba(190,214,255,.12);color:var(--ui-text);font-size:14px;font-weight:600;animation:toast-in .25s ease-out}
+.toast.is-error{border-color:var(--ui-bad-line)}
+.toast-icon{flex:none;width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:var(--ui-good-bg);color:var(--ui-good);border:1px solid var(--ui-good-line)}
+.toast.is-error .toast-icon{background:var(--ui-bad-bg);color:var(--ui-bad);border-color:var(--ui-bad-line)}
+.toast-icon svg{width:14px;height:14px}
+.toast-text{min-width:0;overflow-wrap:anywhere}
+.toast-close{flex:none;width:32px;height:32px;min-height:32px;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:8px;background:transparent;color:var(--ui-muted);font-size:17px;line-height:1;cursor:pointer}
+.toast-close:hover{color:var(--ui-text);background:var(--ui-btn-hover)}
+.toast.is-leaving{opacity:0;transform:translateY(-6px);transition:opacity .25s,transform .25s}
+@keyframes toast-in{from{opacity:0;transform:translateY(-10px)}to{opacity:1;transform:none}}
+@media(max-width:800px){.toast-stack{top:12px;right:12px;left:12px;justify-items:stretch}.toast{max-width:none}}
+@media(prefers-reduced-motion:reduce){.toast{animation:none}.toast.is-leaving{transition:none}}
 .setting-notice{background:var(--ui-soft);padding:12px;border:1px solid var(--ui-line);border-radius:8px}
 .settings-grid{display:grid;grid-template-columns:1fr 1fr;gap:28px;margin-top:24px}
 .settings-grid>div{min-width:0}
@@ -419,6 +432,36 @@ export function navigationHtml(adminPath, active, showAdmin = true, siteTitle = 
 // 所有页面共享的键盘操作：设置深链接、表单标签以及原生弹窗焦点管理。
 export const UI_CLIENT_JS = String.raw`
 (function(){
+  // 悬浮提示 toast：保存成功/失败统一入口；queueToast 跨页面刷新保留（保存后常 reload）。
+  function showToast(message,type){
+    var stack=document.querySelector('.toast-stack');
+    if(!stack){stack=document.createElement('div');stack.className='toast-stack';stack.setAttribute('aria-live','polite');document.body.appendChild(stack);}
+    var toast=document.createElement('div');
+    toast.className='toast'+(type==='error'?' is-error':'');
+    toast.setAttribute('role',type==='error'?'alert':'status');
+    var icon=document.createElement('span');icon.className='toast-icon';icon.setAttribute('aria-hidden','true');
+    icon.innerHTML=type==='error'
+      ?'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>'
+      :'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4.5 12.5 5 5 10-11"/></svg>';
+    var text=document.createElement('span');text.className='toast-text';text.textContent=message;
+    var close=document.createElement('button');close.type='button';close.className='toast-close';close.setAttribute('aria-label','关闭提示');close.textContent='×';
+    var timer=null;
+    function dismiss(){if(timer)clearTimeout(timer);toast.classList.add('is-leaving');setTimeout(function(){toast.remove();},260);}
+    close.addEventListener('click',dismiss);
+    toast.append(icon,text,close);stack.appendChild(toast);
+    timer=setTimeout(dismiss,type==='error'?4500:2500);
+    return toast;
+  }
+  function queueToast(message,type){try{sessionStorage.setItem('ui-toast',JSON.stringify({message:message,type:type||'success'}));}catch(e){}}
+  function showPendingToast(){
+    try{
+      var raw=sessionStorage.getItem('ui-toast');if(!raw)return;
+      sessionStorage.removeItem('ui-toast');
+      var data=JSON.parse(raw);if(data&&data.message)showToast(data.message,data.type);
+    }catch(e){}
+  }
+  window.showToast=showToast;window.queueToast=queueToast;window.showPendingToast=showPendingToast;
+  showPendingToast();
   // 国旗图片失败兜底：含 4 秒局部刷新后新插入的图片（error 可能早于插入触发）。
   function markFlag(img){if(img&&img.parentNode&&img.parentNode.classList.contains('flag-wrap'))img.parentNode.classList.add('flag-failed');}
   document.addEventListener('error',function(e){if(e.target&&e.target.tagName==='IMG')markFlag(e.target);},true);

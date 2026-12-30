@@ -1,4 +1,4 @@
-import { UI_STYLES, FAVICON_LINK, escapeHtml } from './ui.js';
+import { UI_STYLES, UI_CLIENT_JS, FAVICON_LINK, escapeHtml } from './ui.js';
 
 export function loginPageHtml(next, theme, siteTitle = '') {
   const brand = escapeHtml(String(siteTitle || '').trim() || 'CF Monitor');
@@ -18,6 +18,7 @@ h1{font-size:24px;margin:0}p{line-height:1.6}label{display:grid;gap:8px}input,bu
 <label>用户名<input id="username" name="username" autocomplete="username" required maxlength="80"></label>
 <label>密码<span class="password-wrap"><input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256"><button class="toggle-password" id="toggle-password" type="button" aria-label="显示密码" aria-pressed="false">显示</button></span></label>
 <button id="submit" type="submit">登录并继续</button><p id="message" role="status"></p><a href="/">返回监控首页</a></form></main>
+<script>${UI_CLIENT_JS}</script>
 <script>const target=${JSON.stringify(target).replace(/</g,'\\u003c')};
 document.getElementById('toggle-password').addEventListener('click',function(){const input=document.getElementById('password'),show=input.type==='password';input.type=show?'text':'password';this.textContent=show?'隐藏':'显示';this.setAttribute('aria-label',show?'隐藏密码':'显示密码');this.setAttribute('aria-pressed',String(show));input.focus();});
 document.getElementById('login').addEventListener('submit',async function(e){

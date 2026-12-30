@@ -1436,13 +1436,13 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
             try {
               const res = await fetch('${sys.admin_path}/api', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'pull_github' }) });
               if (res.ok) {
-                alert('✅ Github 最新主题及 Peers 测速节点拉取成功！页面将自动刷新加载新主题。');
+                queueToast('拉取成功，页面已刷新加载新主题');
                 location.reload();
               } else {
-                alert('❌ 拉取失败，请检查网络或稍后重试');
+                showToast('拉取失败，请检查网络或稍后重试', 'error');
               }
             } catch (e) {
-              alert('❌ 请求发生错误: ' + e.message);
+              showToast('请求发生错误: ' + e.message, 'error');
             }
             btn.innerText = originalText;
             btn.disabled = false;
@@ -1467,7 +1467,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
             };
             reader.readAsDataURL(file);
           }
-          async function adminRequest(data, button, feedbackId = 'admin-feedback') {
+          async function adminRequest(data, button, feedbackId = 'admin-feedback', successMessage = '') {
             const feedback = document.getElementById(feedbackId);
             feedback.hidden = true;
             if (button) button.disabled = true;
@@ -1478,9 +1478,11 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                 try { const result = await res.json(); message = result.error || message; } catch (e) {}
                 throw new Error(message);
               }
+              if (successMessage) queueToast(successMessage);
               return true;
             } catch (error) {
               feedback.textContent = error.message === 'Failed to fetch' ? '网络连接失败，输入内容已保留，请重试。' : error.message;
+              showToast(feedback.textContent, 'error');
               feedback.hidden = false;
               feedback.scrollIntoView({ block: 'nearest' });
               return false;
@@ -1488,7 +1490,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
           }
           async function saveLogin(button) {
             const saved = await adminRequest({ action: 'change_login', username: document.getElementById('login_username').value,
-              current_password: document.getElementById('login_current').value, password: document.getElementById('login_password').value }, button);
+              current_password: document.getElementById('login_current').value, password: document.getElementById('login_password').value }, button, 'admin-feedback', '登录信息保存成功，请重新登录');
             if (saved) { document.getElementById('login_current').value = ''; document.getElementById('login_password').value = ''; location.assign('/login?next=' + encodeURIComponent(location.pathname)); }
           }
           async function saveSettings() {
@@ -1531,9 +1533,11 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                 ping_node_cm: document.getElementById('cfg_ping_node_cm').value
               }
             };
-            if (await adminRequest(data, document.getElementById('btn-save-settings'))) {
+            if (await adminRequest(data, document.getElementById('btn-save-settings'), 'admin-feedback', '保存成功')) {
               const newPath = document.getElementById('cfg_admin_path').value || '/admin';
-              window.location.href = (newPath.startsWith('/') ? newPath : '/' + newPath) + '#settings';
+              const targetPath = newPath.startsWith('/') ? newPath : '/' + newPath;
+              if (targetPath === location.pathname) { location.hash = 'settings'; showPendingToast(); }
+              else window.location.href = targetPath + '#settings';
             }
           }
 
@@ -1541,14 +1545,14 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
             const field = document.getElementById('newName');
             const name = field.value.trim();
             if (!name) { field.setCustomValidity('请输入节点名称'); field.reportValidity(); return; }
-            if (await adminRequest({ action: 'add', name }, document.getElementById('btn-add-server'))) location.reload();
+            if (await adminRequest({ action: 'add', name }, document.getElementById('btn-add-server'), 'admin-feedback', '节点添加成功')) location.reload();
           }
           async function deleteServer(id, button) {
             const row = button && button.closest ? button.closest('tr') : null;
             const cell = row ? row.querySelector('td[data-label="节点"]') : null;
             const name = cell ? (cell.getAttribute('title') || cell.textContent.trim()) : '';
             if (!confirm(name ? '确定要删除节点「' + name + '」吗？此操作不可恢复。' : '确定要删除这个节点吗？')) return;
-            if (await adminRequest({ action: 'delete', id })) location.reload();
+            if (await adminRequest({ action: 'delete', id }, null, 'admin-feedback', '节点已删除')) location.reload();
           }
           function openInstallModal(id, uninstall) {
             const prefix = uninstall ? 'uncmd-' : 'cmd-';
@@ -1562,7 +1566,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
           }
           async function rotateInstallToken() {
             if (!window.currentInstallId || !confirm('重新生成后旧短命令立即失效，确认？')) return;
-            if (await adminRequest({ action: 'rotate_install_token', id: window.currentInstallId }, null, 'install-feedback')) location.reload();
+            if (await adminRequest({ action: 'rotate_install_token', id: window.currentInstallId }, null, 'install-feedback', '安装令牌已重新生成')) location.reload();
           }
           function closeInstallModal() { document.getElementById('installModal').style.display = 'none'; }
           async function copyInstallCommand(fieldId) {
@@ -1609,7 +1613,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
               is_hidden: document.getElementById('editHidden').value,
               disk_quota_gb: document.getElementById('editDiskQuota').value
             };
-            if (await adminRequest(data, document.getElementById('btn-save-edit'), 'edit-feedback')) location.reload();
+            if (await adminRequest(data, document.getElementById('btn-save-edit'), 'edit-feedback', '保存成功')) location.reload();
           }
           function toggleFreqMode() {
             const el = document.getElementById('cfg_frequency_mode');
