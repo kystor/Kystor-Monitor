@@ -244,7 +244,12 @@ func (p *collector) probeHTTP(ctx context.Context, target string) string {
 	req.Header.Set("Range", "bytes=0-1023")
 	req.Header.Set("Accept-Encoding", "identity")
 	start := time.Now()
-	response, err := p.http.Do(req)
+	// 延迟探测只测目标本身：不跟随跳转，301/403 等响应都说明目标可达。
+	// 字节目标 lf3-ips 会 301 到 https 再 307 到其它域名，跟随跳转会被上报客户端的安全策略拒绝并误报不通。
+	probeClient := &http.Client{Transport: p.http.Transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	response, err := probeClient.Do(req)
 	if err != nil {
 		return "0"
 	}

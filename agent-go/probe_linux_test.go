@@ -54,3 +54,16 @@ func TestProbeResponseReadIsBounded(t *testing.T) {
 	}
 	<-stopped
 }
+
+func TestProbeRedirectCountsAsReachable(t *testing.T) {
+	// 字节目标会先 301 到 https、再 307 到其它域名；探测不跟随跳转，跳转响应本身即算可达。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://example.com/", http.StatusMovedPermanently)
+	}))
+	defer srv.Close()
+	p := &collector{http: newHTTPClient()}
+	defer p.http.CloseIdleConnections()
+	if p.probeHTTP(context.Background(), srv.URL) == "0" {
+		t.Fatal("跳转响应应算可达，不应误报不通")
+	}
+}
