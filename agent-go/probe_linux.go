@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -56,6 +57,7 @@ type collector struct {
 	container        *containerStats
 	diskUsedCache    uint64
 	diskUsedAt       time.Time
+	dynamicMu        sync.Mutex
 }
 
 func newCollector(c Config) (*collector, error) {
@@ -259,6 +261,10 @@ func (p *collector) updateProbes(ctx context.Context) {
 	if now.Sub(p.lastPing) >= 30*time.Second {
 		regions := []string{"bj", "sh", "gd"}
 		region := regions[(now.Unix()/30)%3]
+		// 四路延迟并行探测，最慢一路决定耗时，不再串行堵住上报。
+		var wg sync.WaitGroup
+		results := make(map[string]string, 4)
+		var mu sync.Mutex
 		for _, item := range []struct{ key, target, network string }{
 			{"ping_ct", p.c.PingCT, "ct"}, {"ping_cu", p.c.PingCU, "cu"}, {"ping_cm", p.c.PingCM, "cm"}, {"ping_bd", "lf3-ips.zstaticcdn.com", ""},
 		} {
@@ -266,35 +272,55 @@ func (p *collector) updateProbes(ctx context.Context) {
 			if target == "" || target == "default" {
 				target = region + "-" + item.network + "-dualstack.ip.zstaticcdn.com"
 			}
-			p.dynamic[item.key] = p.probeHTTP(ctx, target)
+			wg.Add(1)
+			go func(key, target string) {
+				defer wg.Done()
+				value := p.probeHTTP(ctx, target)
+				mu.Lock()
+				results[key] = value
+				mu.Unlock()
+			}(item.key, target)
+		}
+		wg.Wait()
+		for key, value := range results {
+			p.dynamic[key] = value
 		}
 		p.lastPing = time.Now()
 	}
 	if now.Sub(p.lastIP) >= 300*time.Second {
+		var ipWg sync.WaitGroup
 		for _, network := range []string{"tcp4", "tcp6"} {
-			transport := p.http.Transport.(*http.Transport).Clone()
-			// 只针对连通性检查指定 IP 族，不改变常规上报的代理和连接策略。
-			transport.Proxy = nil
-			transport.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
-			}
-			client := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: p.http.CheckRedirect}
-			key := "ip_v4"
-			if network == "tcp6" {
-				key = "ip_v6"
-			}
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://cloudflare.com/cdn-cgi/trace", nil)
-			resp, err := client.Do(req)
-			p.dynamic[key] = "0"
-			if err == nil {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-				resp.Body.Close()
-				if bytes.Contains(body, []byte("ip=")) {
-					p.dynamic[key] = "1"
+			ipWg.Add(1)
+			go func(network string) {
+				defer ipWg.Done()
+				transport := p.http.Transport.(*http.Transport).Clone()
+				// 只针对连通性检查指定 IP 族，不改变常规上报的代理和连接策略。
+				transport.Proxy = nil
+				transport.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, network, addr)
 				}
-			}
-			transport.CloseIdleConnections()
+				client := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: p.http.CheckRedirect}
+				key := "ip_v4"
+				if network == "tcp6" {
+					key = "ip_v6"
+				}
+				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://cloudflare.com/cdn-cgi/trace", nil)
+				resp, err := client.Do(req)
+				value := "0"
+				if err == nil {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+					resp.Body.Close()
+					if bytes.Contains(body, []byte("ip=")) {
+						value = "1"
+					}
+				}
+				p.dynamicMu.Lock()
+				p.dynamic[key] = value
+				p.dynamicMu.Unlock()
+				transport.CloseIdleConnections()
+			}(network)
 		}
+		ipWg.Wait()
 		p.lastIP = time.Now()
 	}
 }
@@ -306,12 +332,24 @@ func runProbe(ctx context.Context, c Config, once bool) error {
 	}
 	defer p.http.CloseIdleConnections()
 	var retry backoff
+	var sampleRetry backoff
 	for ctx.Err() == nil {
 		p.updateProbes(ctx)
 		metrics, err := p.sample()
 		if err != nil {
-			return fmt.Errorf("采样失败：%w", err)
+			// 采样偶发失败不退出进程：退避后重试，避免容器反复重启。
+			if once {
+				return fmt.Errorf("采样失败：%w", err)
+			}
+			d := sampleRetry.delay(false, 0, "")
+			log.Printf("采样失败，%.0f 秒后重试：%v", d.Seconds(), err)
+			setHealth(c, "probe", false, "采样失败，等待重试")
+			if !wait(ctx, d) {
+				return nil
+			}
+			continue
 		}
+		sampleRetry.failures = 0
 		payload := map[string]any{"id": c.NodeID, "secret": c.Secret, "metrics": metrics, "sample_id": randomID(), "sample_time": time.Now().UnixMilli(), "agent_version": version}
 		// 失败重发相同样本 ID，后端可去重；网络失败不会反复采样并重复记账。
 		data, _ := json.Marshal(payload)

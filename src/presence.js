@@ -166,6 +166,8 @@ export class PresenceHub extends DurableObject {
     const prev = (await this.ctx.storage.get('state')) || {};
     const until = active ? now + 120_000 : 0;
     if (!force && prev.tier === tier && Number(prev.until || 0) - now > 60_000) return;
+    // 无人观看且已是空闲态：不重复写 DO 存储与 D1（原先每 5 分钟空写一次）。
+    if (!force && !active && prev.tier === 'idle' && !prev.until) return;
 
     const state = { tier, interval: seconds, until, updated: now };
     await this.ctx.storage.put('state', state);
@@ -183,7 +185,9 @@ export class PresenceHub extends DurableObject {
 
   async alarm() {
     await this.publish();
-    const hasViewers = this.ctx.getWebSockets().length > 0;
-    await this.ctx.storage.setAlarm(Date.now() + (hasViewers ? 10_000 : 300_000));
+    // 无连接时不再续闹钟；新观众接入时 accept() 会重新设置。
+    if (this.ctx.getWebSockets().length > 0) {
+      await this.ctx.storage.setAlarm(Date.now() + 10_000);
+    }
   }
 }

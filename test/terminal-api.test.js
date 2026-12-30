@@ -5,6 +5,9 @@ import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { trafficUpdate } from '../src/traffic.js';
 import { loadIdentity, authenticate, changeLogin, loginCookie } from '../src/identity.js';
+import { safeEqual, deriveTelegramSecret, deriveAgentToken, deriveInstallToken, verifyAgentToken, verifyTicket, issuePresenceTicket } from '../src/terminal-auth.js';
+import * as hardening from '../src/hardening.js';
+import { escapeHtml } from '../src/ui.js';
 
 // 执行真实 Worker 路由，仅替换宿主导入和外部 DB/DO。
 const source = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8')
@@ -19,7 +22,7 @@ function harness({ agent = false, opened = { opened: true }, identityLoader = lo
   const state = { meta: { node: 'node', cols: 80, rows: 24, agentInstance: 'boot-id' }, agent };
   const env = {
     API_SECRET: 'test-password',
-    DB: { prepare(sql) { return {
+    DB: { batch: async (stmts) => Promise.all(stmts.map((st) => st.run())), prepare(sql) { return {
       bind(...values) { this.args = values; return this; },
       async first() { return sql.includes('runtime_identity') ? (identityRows.has(this.args[0]) ? { value: identityRows.get(this.args[0]) } : null) : { id: 'node', agent_os: 'debian' }; },
       async all() { return { results: sql.includes('settings') ? [{ key: 'terminal_enabled', value: 'true' }] : [] }; },
@@ -37,6 +40,8 @@ function harness({ agent = false, opened = { opened: true }, identityLoader = lo
   const context = vm.createContext({
     URL, Request, Response, TextEncoder, TextDecoder, Uint8Array, atob,
     loadIdentity: identityLoader, authenticate, changeLogin, loginCookie, trafficUpdate,
+    safeEqual, deriveTelegramSecret, deriveAgentToken, deriveInstallToken, verifyAgentToken, verifyTicket, issuePresenceTicket,
+    escapeHtml, ...hardening,
     latestRelease: async () => { if (!manifest) throw new Error('Release 不可用'); return manifest; },
     releaseInstaller: async () => releaseScript,
     console: logger,
@@ -45,7 +50,7 @@ function harness({ agent = false, opened = { opened: true }, identityLoader = lo
   });
   vm.runInContext(source, context);
   const request = (path, body) => context.worker.fetch(new Request(path.startsWith('/') ? 'https://test' + path : 'https://test/api/term/' + path, {
-    method: 'POST', headers: { Authorization: 'Basic ' + btoa('admin:test-password') }, body: JSON.stringify(body),
+    method: 'POST', headers: { Authorization: 'Basic ' + btoa('admin:test-password'), Origin: 'https://test' }, body: JSON.stringify(body),
   }), env, {});
   const get = (path) => context.worker.fetch(new Request('https://test' + path), env, {});
   return { calls, request, get };

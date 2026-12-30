@@ -6,10 +6,13 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/disk"
 )
+
+var diskEstimateRunning atomic.Bool
 
 // diskMetrics 返回实际可用文件系统容量（MiB）。
 // 容器 overlay 的 statfs 往往是宿主机容量：若配置了分配容量（面板节点设置），
@@ -24,14 +27,15 @@ func diskMetrics(overrideGB float64, cachedUsed *uint64, cachedAt *time.Time) (t
 		override := uint64(overrideGB * 1024 * 1024 * 1024)
 		if override < total {
 			total = override
-			if cachedUsed == nil || time.Since(*cachedAt) > 10*time.Minute {
-				estimate := estimateVisibleUsed()
-				if cachedUsed != nil {
-					*cachedUsed = estimate
+			if cachedUsed != nil {
+				// 目录遍历最长 20 秒，放到后台异步刷新，采样只读缓存不阻塞上报。
+				if time.Since(*cachedAt) > 10*time.Minute && diskEstimateRunning.CompareAndSwap(false, true) {
 					*cachedAt = time.Now()
+					go func() {
+						defer diskEstimateRunning.Store(false)
+						*cachedUsed = estimateVisibleUsed()
+					}()
 				}
-				used = estimate
-			} else {
 				used = *cachedUsed
 			}
 			if used > total {

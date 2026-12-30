@@ -6,7 +6,7 @@ keep_vars = true
 [vars]
 # Agent 安装/升级文件的下载仓库（账号/仓库）。Fork 部署时改成你自己的仓库，
 # 并先在该仓库发布正式 Release。
-AGENT_RELEASE_REPO = "kystor/server-monitor"
+AGENT_RELEASE_REPO = "kystor/Kystor-Monitor"
 
 # D1
 [[d1_databases]]
@@ -41,3 +41,7 @@ new_sqlite_classes = ["PresenceHub", "AgentHub", "TerminalRoom"]
 type = "Text"
 globs = ["**/@xterm/**/lib/*.js", "**/@xterm/**/css/*.css", "**/@xterm/**/LICENSE"]
 fallthrough = true
+
+# 每分钟离线检查（全离线时也能告警）
+[triggers]
+crons = ["* * * * *"]

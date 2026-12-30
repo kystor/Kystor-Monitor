@@ -20,9 +20,20 @@ import {
   issuePresenceTicket,
   issueTerminalTicket,
   verifyTicket,
-  deriveAgentToken, deriveInstallToken, safeEqual,
+  deriveAgentToken, deriveInstallToken, deriveTelegramSecret, safeEqual,
   verifyAgentToken,
 } from './terminal-auth.js';
+import {
+  sanitizeSettings, sanitizeMetrics, clampSampleTime, publicServerView,
+  validateGossip, createRateLimiter, fetchWithTimeout, readJsonBody,
+} from './hardening.js';
+
+const loginLimiter = createRateLimiter({ max: 10, windowMs: 600_000 });
+const gossipLimiter = createRateLimiter({ max: 30, windowMs: 60_000 });
+// 设置与认证配置短缓存：每请求全量读 D1 是 Error 1102 主因之一。
+// 写入设置/改登录时主动失效；跨 isolate 最多 5 秒延迟。
+const CONFIG_TTL_MS = 5_000;
+function invalidateConfigCache() { globalThis.__cfgCache = null; }
 
 export { PresenceHub, AgentHub, TerminalRoom };
 
@@ -90,7 +101,7 @@ function applyDiskQuota(server) {
   return server;
 }
 
-async function handleRequest(request, env, ctx, updateAttempt = 0) {
+async function handleRequest(request, env, ctx, updateAttempt = 0, internalCron = false) {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname.startsWith('/terminal-assets/')) return terminalAssetResponse(url.pathname);
     // 公共安装文件不依赖后台页面、节点配置或数据库认证初始化。
@@ -172,7 +183,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
         const checkNodes = await env.DB.prepare("SELECT value FROM settings WHERE key = 'cached_nodes_data'").first();
         if (!checkNodes) {
            try {
-               const res = await fetch('https://raw.githubusercontent.com/a63414262/CF-Server-Monitor-Pro/refs/heads/main/nodes.json');
+               const res = await fetchWithTimeout('https://raw.githubusercontent.com/a63414262/CF-Server-Monitor-Pro/refs/heads/main/nodes.json', {}, 8_000);
                if (res.ok) {
                    const dataText = await res.text();
                    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('cached_nodes_data', ?)").bind(dataText).run();
@@ -196,8 +207,12 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     // 1. 认证机制与全局设置加载
     // ==========================================
     // 数据库为认证配置的权威来源，环境变量仅用于首次迁移；失败关闭，绝不回退为空密钥。
+    const cfgCache = globalThis.__cfgCache;
     let identity;
-    try { identity = await loadIdentity(env); }
+    try {
+      identity = cfgCache && Date.now() - cfgCache.at < CONFIG_TTL_MS
+        ? cfgCache.identity : await loadIdentity(env);
+    }
     catch (error) {
       // 仅记录异常类型和消息，避免把环境变量、请求内容或认证值写入日志。
       console.error('认证配置初始化失败', {
@@ -241,9 +256,18 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     };
 
     try {
-      const { results } = await env.DB.prepare('SELECT * FROM settings').all();
-      if (results && results.length > 0) results.forEach(r => sys[r.key] = r.value);
-    } catch (e) {}
+      if (cfgCache && Date.now() - cfgCache.at < CONFIG_TTL_MS) {
+        Object.assign(sys, cfgCache.sys);
+      } else {
+        const { results } = await env.DB.prepare('SELECT key, value FROM settings').all();
+        if (results && results.length > 0) results.forEach(r => sys[r.key] = r.value);
+        globalThis.__cfgCache = { at: Date.now(), identity, sys: { ...sys } };
+      }
+    } catch (e) {
+      // 读不到设置时失败关闭：不能用默认公开配置继续服务。
+      if (cfgCache) Object.assign(sys, cfgCache.sys);
+      else return new Response('系统设置暂不可读取，请稍后重试', { status: 503 });
+    }
 
     if (!sys.admin_path) sys.admin_path = '/admin';
     if (!sys.admin_path.startsWith('/')) sys.admin_path = '/' + sys.admin_path;
@@ -263,14 +287,21 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     }
     if (request.method === 'POST' && url.pathname === '/api/auth/login') {
       if (request.headers.get('Origin') !== url.origin) return jsonOut({ error: '请从本站登录页面提交' }, 403);
-      let data;
-      try { data = await request.json(); } catch { return jsonOut({ error: '登录请求格式错误' }, 400); }
+      const parsedLogin = await readJsonBody(request, 4096);
+      if (parsedLogin.error) return jsonOut({ error: '登录请求格式错误' }, parsedLogin.error === 'too_large' ? 413 : 400);
+      const data = parsedLogin.data;
+      const loginKey = request.headers.get('CF-Connecting-IP') || 'unknown';
+      if (loginLimiter.blocked(loginKey)) return jsonOut({ error: '尝试次数过多，请 10 分钟后再试' }, 429);
       const username = String(data.username || '');
       const password = String(data.password || '');
       if (username.length > 80 || password.length > 256) return jsonOut({ error: '账号或密码格式错误' }, 400);
       const basic = btoa(Array.from(new TextEncoder().encode(username + ':' + password), b => String.fromCharCode(b)).join(''));
       const loginRequest = new Request(request.url, { headers: { Authorization: 'Basic ' + basic } });
-      if (!await authenticate(loginRequest, identity)) return jsonOut({ error: '账号或密码不正确' }, 401);
+      if (!await authenticate(loginRequest, identity)) {
+        loginLimiter.fail(loginKey);
+        return jsonOut({ error: '账号或密码不正确' }, 401);
+      }
+      loginLimiter.clear(loginKey);
       if (!identity.secret) return jsonOut({ error: '通信密钥尚未初始化，请核对服务端配置' }, 503);
       return new Response(JSON.stringify({ ok: true }), {
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Set-Cookie': await loginCookie(identity) },
@@ -305,8 +336,10 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     // 节点菜单使用既有节点通信密钥取得升级脚本；不签发额外票据。
     if (request.method === 'POST' && url.pathname === '/agent/upgrade-manifest') {
       try {
-        const data = await request.json();
-        if (!env.API_SECRET || data.secret !== env.API_SECRET || typeof data.id !== 'string' || !data.id || data.id.length > 64) {
+        const parsedUpgrade = await readJsonBody(request, 4096);
+        if (parsedUpgrade.error) return new Response('Bad Request', { status: 400 });
+        const data = parsedUpgrade.data;
+        if (!env.API_SECRET || !safeEqual(String(data.secret || ''), env.API_SECRET) || typeof data.id !== 'string' || !data.id || data.id.length > 64) {
           return new Response('Unauthorized', { status: 401 });
         }
         const node = await env.DB.prepare('SELECT id, disk_quota_gb FROM servers WHERE id = ?').bind(data.id).first();
@@ -327,6 +360,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     // 在线人群票据与 WebSocket（动态频率）
     // ==========================================
     if (request.method === 'POST' && url.pathname === '/api/presence/ticket') {
+      if (request.headers.get('Origin') && request.headers.get('Origin') !== url.origin) return jsonOut({ error: 'Forbidden' }, 403);
       let role = 'public';
       if ((await checkAuth())) role = 'admin';
       else if (String(sys.is_public) !== 'true') return authResponse(sys.site_title);
@@ -396,10 +430,12 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     }
 
     if (request.method === 'POST' && url.pathname === '/api/term/session') {
+      if (request.headers.get('Origin') !== url.origin) return jsonOut({ error: 'forbidden_origin', message: '请从本站终端页面提交' }, 403);
       if (!(await checkAuth())) return authResponse(sys.admin_title);
       if (String(sys.terminal_enabled) !== 'true') return jsonOut({ error: 'terminal_disabled', message: '网页终端未开启' }, 403);
-      let body = {};
-      try { body = await request.json(); } catch {}
+      const parsedTerm = await readJsonBody(request, 4096);
+      if (parsedTerm.error) return jsonOut({ error: 'bad_request', message: '请求格式错误' }, 400);
+      const body = parsedTerm.data;
       const nodeId = String(body.node || '');
       if (!nodeId) return jsonOut({ error: 'missing_node', message: '缺少节点 ID' }, 400);
       const node = await env.DB.prepare('SELECT id, name, agent_os FROM servers WHERE id = ?').bind(nodeId).first();
@@ -506,9 +542,11 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
 
     // 关闭终端会话：页面关闭/点“关闭”时立即释放名额，不必等保留期。
     if (request.method === 'POST' && url.pathname === '/api/term/close') {
+      if (request.headers.get('Origin') !== url.origin) return jsonOut({ error: 'forbidden_origin', message: '请从本站终端页面提交' }, 403);
       if (!(await checkAuth())) return authResponse(sys.admin_title);
-      let body = {};
-      try { body = await request.json(); } catch {}
+      const parsedTerm = await readJsonBody(request, 4096);
+      if (parsedTerm.error) return jsonOut({ error: 'bad_request', message: '请求格式错误' }, 400);
+      const body = parsedTerm.data;
       const sessionId = String(body.session || '');
       if (!sessionId) return jsonOut({ error: 'missing_session', message: '缺少会话 ID' }, 400);
       try {
@@ -523,10 +561,12 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
 
 
     if (request.method === 'POST' && url.pathname === '/api/term/reattach') {
+      if (request.headers.get('Origin') !== url.origin) return jsonOut({ error: 'forbidden_origin', message: '请从本站终端页面提交' }, 403);
       if (!(await checkAuth())) return authResponse(sys.admin_title);
       if (String(sys.terminal_enabled) !== 'true') return jsonOut({ error: 'terminal_disabled' }, 403);
-      let body = {};
-      try { body = await request.json(); } catch {}
+      const parsedTerm = await readJsonBody(request, 4096);
+      if (parsedTerm.error) return jsonOut({ error: 'bad_request', message: '请求格式错误' }, 400);
+      const body = parsedTerm.data;
       const sessionId = String(body.session || '');
       if (!sessionId) return jsonOut({ error: 'missing_session' }, 400);
       const stateRes = await roomFor(sessionId).fetch('https://room/state');
@@ -673,15 +713,19 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     const sendTelegram = async (msg) => {
       if (sys.tg_notify !== 'true' || !sys.tg_bot_token || !sys.tg_chat_id) return;
       try {
-        await fetch(`https://api.telegram.org/bot${sys.tg_bot_token}/sendMessage`, {
+        await fetchWithTimeout(`https://api.telegram.org/bot${sys.tg_bot_token}/sendMessage`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: sys.tg_chat_id, text: msg, parse_mode: 'HTML' })
-        });
+        }, 8_000);
       } catch (e) {}
     };
 
-    const checkOfflineNodes = async () => {
+    const checkOfflineNodes = async (force = false) => {
       if (sys.tg_notify !== 'true') return;
+      // 每条上报都全量扫描是资源浪费：普通触发最多每分钟一次，Cron 强制执行。
+      const lastCheck = globalThis.__offlineCheckAt || 0;
+      if (!force && Date.now() - lastCheck < 60_000) return;
+      globalThis.__offlineCheckAt = Date.now();
       try {
         const { results: allServers } = await env.DB.prepare('SELECT id, name, last_updated FROM servers').all();
         let alertState = {};
@@ -697,16 +741,22 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
           const isOffline = diff > alertThresMs; 
 
           if (isOffline && !alertState[s.id]) {
-            await sendTelegram(`⚠️ <b>节点离线告警</b>\n\n<b>节点名称:</b> ${s.name}\n<b>状态:</b> 离线 (超过判定阈值未上报)\n<b>时间:</b> ${new Date().toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai'})}`);
+            await sendTelegram(`⚠️ <b>节点离线告警</b>\n\n<b>节点名称:</b> ${escapeHtml(s.name)}\n<b>状态:</b> 离线 (超过判定阈值未上报)\n<b>时间:</b> ${new Date().toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai'})}`);
             alertState[s.id] = true; stateChanged = true;
           } else if (!isOffline && alertState[s.id]) {
-            await sendTelegram(`✅ <b>节点恢复通知</b>\n\n<b>节点名称:</b> ${s.name}\n<b>状态:</b> 恢复在线\n<b>时间:</b> ${new Date().toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai'})}`);
+            await sendTelegram(`✅ <b>节点恢复通知</b>\n\n<b>节点名称:</b> ${escapeHtml(s.name)}\n<b>状态:</b> 恢复在线\n<b>时间:</b> ${new Date().toLocaleString('zh-CN', {timeZone: 'Asia/Shanghai'})}`);
             delete alertState[s.id]; stateChanged = true;
           }
         }
         if (stateChanged) await env.DB.prepare('INSERT INTO settings (key, value) VALUES ("alert_state", ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').bind(JSON.stringify(alertState)).run();
       } catch (e) {}
     };
+
+    // Cron 定时离线检查：全部节点离线（无人上报）时也能告警，不依赖上报触发。
+    if (internalCron && request.method === 'POST' && url.pathname === '/api/internal/offline-check') {
+      await checkOfflineNodes(true);
+      return jsonOut({ ok: true });
+    }
 
     const getFooterHtml = (sys) => `
       <div style="text-align: center; margin-top: 40px; padding-bottom: 20px; font-size: 13px; color: inherit; opacity: 0.8;">
@@ -736,7 +786,10 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     if (request.method === 'GET' && url.pathname === '/api/rank') {
       try {
         const nowMs = Date.now();
-        await env.DB.prepare("DELETE FROM peers WHERE last_seen < ? AND last_seen > 0").bind(nowMs - 86400000).run();
+        if (nowMs - (globalThis.__peerPruneAt || 0) > 3600_000) {
+          globalThis.__peerPruneAt = nowMs;
+          ctx.waitUntil(env.DB.prepare("DELETE FROM peers WHERE last_seen < ? AND last_seen > 0").bind(nowMs - 86400000).run().catch(() => {}));
+        }
         const { results: rankData } = await env.DB.prepare('SELECT domain, server_count as servers, total_asset as assets, last_seen FROM peers ORDER BY total_asset DESC, server_count DESC LIMIT 100').all();
         
         let asset_rank = 0; let server_rank = 0; let global_servers = 0; let global_assets = 0;
@@ -758,9 +811,15 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
       if (sys.is_public !== 'true' && !(await checkAuth())) return authResponse(sys.site_title);
       const id = url.searchParams.get('id');
       if (!id) return new Response('Miss ID', { status: 400 });
-      const server = await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(id).first();
+      const server = await env.DB.prepare(`SELECT id, name, cpu, ram, disk, load_avg, uptime, last_updated,
+        ram_total, ram_used, swap_total, swap_used, disk_total, disk_used, net_rx, net_tx,
+        net_in_speed, net_out_speed, os, cpu_info, arch, boot_time, processes, tcp_conn, udp_conn,
+        country, ip_v4, ip_v6, server_group, price, expire_date, bandwidth, traffic_limit,
+        ping_ct, ping_cu, ping_cm, ping_bd, monthly_rx, monthly_tx, history, virt, agent_os, is_hidden
+        FROM servers WHERE id = ?`).bind(id).first();
       if (!server || server.is_hidden === 'true') return new Response('Not Found', { status: 404 });
-      return new Response(JSON.stringify(server), { headers: { 'Content-Type': 'application/json' } });
+      applyDiskQuota(server);
+      return new Response(JSON.stringify(publicServerView(server, sys)), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
     }
 
     // ==========================================
@@ -768,17 +827,19 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     // ==========================================
     if (request.method === 'POST' && url.pathname === '/api/gossip') {
       try {
-        const payload = await request.json();
-        if (!payload.domain || !payload.version) return new Response('Bad Request', {status: 400});
+        const gossipKey = request.headers.get('CF-Connecting-IP') || 'unknown';
+        if (gossipLimiter.blocked(gossipKey)) return new Response('Too Many Requests', { status: 429 });
+        gossipLimiter.fail(gossipKey);
+        const parsedGossip = await readJsonBody(request, 65_536);
+        if (parsedGossip.error) return new Response('Bad Request', { status: 400 });
+        const payload = validateGossip(parsedGossip.data, myDomain);
+        if (!payload) return new Response('Bad Request', { status: 400 });
         await env.DB.prepare(`
           INSERT INTO peers (domain, server_count, total_asset, version, last_seen) VALUES (?, ?, ?, ?, ?)
           ON CONFLICT(domain) DO UPDATE SET server_count = excluded.server_count, total_asset = excluded.total_asset, version = excluded.version, last_seen = excluded.last_seen WHERE excluded.version > peers.version
-        `).bind(payload.domain, payload.server_count || 0, payload.total_asset || 0, payload.version, Date.now()).run();
-
-        if (Array.isArray(payload.known_peers)) {
-            for (const peerDomain of payload.known_peers.slice(0, 10)) {
-                if (peerDomain !== myDomain) await env.DB.prepare('INSERT OR IGNORE INTO peers (domain, server_count, total_asset, version, last_seen) VALUES (?, 0, 0, 0, 0)').bind(peerDomain).run();
-            }
+        `).bind(payload.domain, payload.server_count, payload.total_asset, payload.version, Date.now()).run();
+        for (const peerDomain of payload.known_peers) {
+            await env.DB.prepare('INSERT OR IGNORE INTO peers (domain, server_count, total_asset, version, last_seen) VALUES (?, 0, 0, 0, 0)').bind(peerDomain).run();
         }
         return new Response('Gossip Synced', {status: 200});
       } catch (e) { return new Response('Gossip Error', {status: 500}); }
@@ -789,29 +850,36 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     // ==========================================
     if (request.method === 'POST' && url.pathname === '/api/tg_webhook') {
       try {
-        const body = await request.json();
+        // 校验 Telegram secret_token 头；旧 webhook 未带密钥时需在后台重新保存一次设置完成绑定。
+        if (!env.API_SECRET || !safeEqual(request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '', await deriveTelegramSecret(env))) {
+          return new Response('Forbidden', { status: 403 });
+        }
+        const parsedTg = await readJsonBody(request, 262_144);
+        if (parsedTg.error) return new Response('Bad Request', { status: 400 });
+        const body = parsedTg.data;
         const message = body.message;
         const callback_query = body.callback_query;
 
         const tgSend = async (chatId, text, keyboard = null) => {
             const payload = { chat_id: chatId, text: text, parse_mode: 'HTML' };
             if (keyboard) payload.reply_markup = keyboard;
-            await fetch(`https://api.telegram.org/bot${sys.tg_bot_token}/sendMessage`, {
+            await fetchWithTimeout(`https://api.telegram.org/bot${sys.tg_bot_token}/sendMessage`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
-            });
+            }, 8_000);
         };
 
         const tgEdit = async (chatId, msgId, text, keyboard = null) => {
             const payload = { chat_id: chatId, message_id: msgId, text: text, parse_mode: 'HTML' };
             if (keyboard) payload.reply_markup = keyboard;
-            await fetch(`https://api.telegram.org/bot${sys.tg_bot_token}/editMessageText`, {
+            await fetchWithTimeout(`https://api.telegram.org/bot${sys.tg_bot_token}/editMessageText`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
-            });
+            }, 8_000);
         };
 
         const updateSetting = async (key, value) => {
             await env.DB.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').bind(key, value).run();
             sys[key] = value;
+            invalidateConfigCache();
         };
 
         let chatId, text, msgId;
@@ -880,7 +948,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                 const id = text.split('_')[2];
                 const s = await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(id).first();
                 if (s) {
-                    const nodeText = `🖥 <b>节点详情:</b> ${s.name}\n\n<b>系统:</b> ${s.agent_os || '未知'}\n<b>分组:</b> ${s.server_group}\n<b>在线时间:</b> ${s.uptime}\n<b>最后更新:</b> ${Math.round((Date.now() - s.last_updated)/1000)}秒前\n\n请选择操作：`;
+                    const nodeText = `🖥 <b>节点详情:</b> ${escapeHtml(s.name)}\n\n<b>系统:</b> ${s.agent_os || '未知'}\n<b>分组:</b> ${escapeHtml(s.server_group)}\n<b>在线时间:</b> ${escapeHtml(s.uptime)}\n<b>最后更新:</b> ${Math.round((Date.now() - s.last_updated)/1000)}秒前\n\n请选择操作：`;
                     const kb = {
                         inline_keyboard: [
                             [{text: '💻 安装命令', callback_data: `cb_cmd_${id}`}, {text: '🗑️ 卸载命令', callback_data: `cb_uncmd_${id}`}],
@@ -898,7 +966,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                 const s = await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(id).first();
                 if (s) {
                     const cmds = await getCmds(s);
-                    await tgSend(chatId, `💻 <b>${s.name}</b> 的安装命令：\n\n<code>${cmds.cmd}</code>\n\n<i>(点击上方代码块自动复制，前往 VPS 终端执行)</i>`);
+                    await tgSend(chatId, `💻 <b>${escapeHtml(s.name)}</b> 的安装命令：\n\n<code>${cmds.cmd}</code>\n\n<i>(点击上方代码块自动复制，前往 VPS 终端执行)</i>`);
                 }
             }
             else if (text.startsWith('cb_uncmd_')) {
@@ -906,7 +974,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                 const s = await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(id).first();
                 if (s) {
                     const cmds = await getCmds(s);
-                    await tgSend(chatId, `🗑️ <b>${s.name}</b> 的卸载命令：\n\n<code>${cmds.unCmd}</code>\n\n<i>(点击自动复制，执行后可完全清理探针残留)</i>`);
+                    await tgSend(chatId, `🗑️ <b>${escapeHtml(s.name)}</b> 的卸载命令：\n\n<code>${cmds.unCmd}</code>\n\n<i>(点击自动复制，执行后可完全清理探针残留)</i>`);
                 }
             }
             else if (text.startsWith('cb_edithelp_')) {
@@ -923,6 +991,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
             }
             else if (text.startsWith('cb_toggle_')) {
                 const key = text.replace('cb_toggle_', '');
+                if (!['is_public','show_price','show_expire','show_bw','show_tf','auto_reset_traffic','enable_popup'].includes(key)) return new Response('OK', { status: 200 });
                 const newVal = sys[key] === 'true' ? 'false' : 'true';
                 await updateSetting(key, newVal);
                 await tgEdit(chatId, msgId, '⚙️ <b>全局设置控制开关</b>\n点击按钮立即切换前台展示状态：', generateSettingsKb());
@@ -959,7 +1028,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                     
                     const newS = await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(id).first();
                     const cmds = await getCmds(newS);
-                    await tgSend(chatId, `✅ <b>节点添加成功！</b>\n名称: ${name}\n系统: ${agentOs}\n\n💻 <b>一键安装命令：</b>\n<code>${cmds.cmd}</code>\n\n<i>去服务器执行此命令即可上线。</i>`);
+                    await tgSend(chatId, `✅ <b>节点添加成功！</b>\n名称: ${escapeHtml(name)}\n系统: ${agentOs}\n\n💻 <b>一键安装命令：</b>\n<code>${cmds.cmd}</code>\n\n<i>去服务器执行此命令即可上线。</i>`);
                 }
             }
             else if (cmd === '/edit') {
@@ -970,7 +1039,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                     const newName = cmdParts[2];
                     const newGroup = cmdParts[3];
                     await env.DB.prepare('UPDATE servers SET name = ?, server_group = ? WHERE id = ?').bind(newName, newGroup, id).run();
-                    await tgSend(chatId, `✅ 节点信息已更新！\n新名称: ${newName}\n新分组: ${newGroup}`);
+                    await tgSend(chatId, `✅ 节点信息已更新！\n新名称: ${escapeHtml(newName)}\n新分组: ${escapeHtml(newGroup)}`);
                 }
             }
             else if (cmd === '/del') {
@@ -1007,14 +1076,14 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                 const v = text.replace(cmdParts[0], '').trim();
                 if (v) {
                     await updateSetting('site_title', v);
-                    await tgSend(chatId, `✅ 前台标题已修改为: ${v}`);
+                    await tgSend(chatId, `✅ 前台标题已修改为: ${escapeHtml(v)}`);
                 }
             }
             else if (cmd === '/set_admintitle') {
                 const v = text.replace(cmdParts[0], '').trim();
                 if (v) {
                     await updateSetting('admin_title', v);
-                    await tgSend(chatId, `✅ 后台标题已修改为: ${v}`);
+                    await tgSend(chatId, `✅ 后台标题已修改为: ${escapeHtml(v)}`);
                 }
             }
         }
@@ -1032,12 +1101,18 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
       if (request.headers.get('Origin') && request.headers.get('Origin') !== url.origin) return jsonOut({ error: '请从本站后台提交' }, 403);
       if (!(await checkAuth())) return authResponse(sys.admin_title);
       try {
-        const data = await request.json();
+        const parsedAdmin = await readJsonBody(request, 3_500_000);
+        if (parsedAdmin.error) return jsonOut({ error: parsedAdmin.error === 'too_large' ? '请求过大' : '请求格式错误' }, parsedAdmin.error === 'too_large' ? 413 : 400);
+        const data = parsedAdmin.data;
         if (data.action === 'change_login') {
           const result = await changeLogin(env, identity, data);
+          if (!result.error) invalidateConfigCache();
           return jsonOut(result, result.status || 200);
         }
         if (data.action === 'save_settings') {
+          const clean = sanitizeSettings(data.settings);
+          if (clean.error) return jsonOut({ error: clean.error }, 400);
+          data.settings = clean.settings;
           if (String(data.settings.frequency_mode || '') === 'dynamic') {
             const policy = normalizePolicy({
               admin: data.settings.report_interval,
@@ -1051,9 +1126,12 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
               });
             }
           }
-          for (const [k, v] of Object.entries(data.settings)) {
-            await env.DB.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').bind(k, v).run();
+          const settingEntries = Object.entries(data.settings);
+          if (settingEntries.length) {
+            await env.DB.batch(settingEntries.map(([k, v]) =>
+              env.DB.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').bind(k, v)));
           }
+          invalidateConfigCache();
           try {
             const policy = normalizePolicy({
               admin: data.settings.report_interval,
@@ -1072,11 +1150,11 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
           }
           if (data.settings.tg_bot_token) {
              try {
-                await fetch(`https://api.telegram.org/bot${data.settings.tg_bot_token}/setWebhook`, {
+                await fetchWithTimeout(`https://api.telegram.org/bot${data.settings.tg_bot_token}/setWebhook`, {
                    method: 'POST', headers: {'Content-Type': 'application/json'},
-                   body: JSON.stringify({ url: `${host}/api/tg_webhook` })
-                });
-                await fetch(`https://api.telegram.org/bot${data.settings.tg_bot_token}/setMyCommands`, {
+                   body: JSON.stringify({ url: `${host}/api/tg_webhook`, secret_token: await deriveTelegramSecret(env) })
+                }, 8_000);
+                await fetchWithTimeout(`https://api.telegram.org/bot${data.settings.tg_bot_token}/setMyCommands`, {
                    method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify({
                       commands: [
@@ -1091,14 +1169,14 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                          { command: "set_admintitle", description: "后台标题 (例: /set_admintitle 管理)" }
                       ]
                    })
-                });
+                }, 8_000);
              } catch(e) {}
           }
           return new Response(JSON.stringify({ success: true }), { headers: { 'Content-Type': 'application/json' } });
         } 
         else if (data.action === 'add') {
           const id = crypto.randomUUID();
-          const name = data.name || 'New Server';
+          const name = String(data.name || 'New Server').slice(0, 120);
           await env.DB.prepare(`
             INSERT INTO servers 
             (id, name, cpu, ram, disk, load_avg, uptime, last_updated, ram_total, net_rx, net_tx, net_in_speed, net_out_speed, os, cpu_info, arch, boot_time, ram_used, swap_total, swap_used, disk_total, disk_used, processes, tcp_conn, udp_conn, country, ip_v4, ip_v6, server_group, price, expire_date, bandwidth, traffic_limit, ping_ct, ping_cu, ping_cm, ping_bd, monthly_rx, monthly_tx, last_rx, last_tx, reset_month, agent_os, history, is_hidden, reset_day) 
@@ -1117,15 +1195,16 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
         else if (data.action === 'edit') {
           await env.DB.prepare(`
             UPDATE servers SET name = ?, server_group = ?, price = ?, expire_date = ?, bandwidth = ?, traffic_limit = ?, is_hidden = ?, reset_day = ?, disk_quota_gb = ? WHERE id = ?
-          `).bind(data.name || 'Unnamed', data.server_group || '默认分组', data.price || '', data.expire_date || '', data.bandwidth || '', data.traffic_limit || '', data.is_hidden || 'false', data.reset_day || '1', String(Math.max(0, Number(data.disk_quota_gb) || 0) || ''), data.id).run();
+          `).bind(String(data.name || 'Unnamed').slice(0, 120), String(data.server_group || '默认分组').slice(0, 60), String(data.price || '').slice(0, 60), String(data.expire_date || '').slice(0, 40), String(data.bandwidth || '').slice(0, 60), String(data.traffic_limit || '').slice(0, 60), data.is_hidden === 'true' ? 'true' : 'false', String(Math.min(31, Math.max(1, parseInt(data.reset_day, 10) || 1))), String(Math.max(0, Number(data.disk_quota_gb) || 0) || ''), data.id).run();
           return new Response(JSON.stringify({ success: true }), { headers: { 'Content-Type': 'application/json' } });
         }
         else if (data.action === 'pull_github') {
           try {
-            const res = await fetch('https://raw.githubusercontent.com/a63414262/CF-Server-Monitor-Pro/refs/heads/main/nodes.json');
+            const res = await fetchWithTimeout('https://raw.githubusercontent.com/a63414262/CF-Server-Monitor-Pro/refs/heads/main/nodes.json', {}, 8_000);
             if (res.ok) {
               const dataText = await res.text();
               await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('cached_nodes_data', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(dataText).run();
+              invalidateConfigCache();
               return new Response(JSON.stringify({ success: true }), { headers: { 'Content-Type': 'application/json' } });
             } else {
               return new Response(JSON.stringify({ error: 'fetch failed' }), { status: 400 });
@@ -1157,9 +1236,9 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
           
           trs += `
             <tr>
-              <td data-label="节点" title="${escapeHtml(s.name)}">${s.name} ${hiddenBadge}</td>
-              <td data-label="分组">${s.server_group || '默认分组'}</td>
-              <td data-label="系统"><span class="badge">${osLabel}</span></td>
+              <td data-label="节点" title="${escapeHtml(s.name)}">${escapeHtml(s.name)} ${hiddenBadge}</td>
+              <td data-label="分组">${escapeHtml(s.server_group || '默认分组')}</td>
+              <td data-label="系统"><span class="badge">${escapeHtml(osLabel)}</span></td>
               <td data-label="状态">${status}</td>
               <td>
                 <div class="node-actions">
@@ -1171,7 +1250,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                     <button onclick="openInstallModal('${s.id}', false)" class="btn action-btn action-install" title="复制安装命令"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>安装探针</button>
                     <button onclick="openInstallModal('${s.id}', true)" class="btn action-btn" title="复制卸载命令"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3m0 0 4 4m-4-4L8 7"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>卸载探针</button>
                     <button onclick="openTerminal('${s.id}')" class="btn action-btn action-main" ${String(sys.terminal_enabled) === 'true' && s.agent_os !== 'windows' ? '' : 'disabled title="请先在系统设置开启网页终端，Windows 节点不支持"'}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 7 5 5-5 5M12 19h7"/></svg>终端</button>
-                    <button onclick="openEditModal('${s.id}', '${s.name}', '${s.server_group||''}', '${s.price||''}', '${s.expire_date||''}', '${s.bandwidth||''}', '${s.traffic_limit||''}', '${s.is_hidden||'false'}', '${s.reset_day||'1'}', '${s.disk_quota_gb||''}')" class="btn action-btn action-main"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg>编辑信息</button>
+                    <button onclick="openEditModal('${s.id}', '${encodeURIComponent(s.name||'')}', '${encodeURIComponent(s.server_group||'')}', '${encodeURIComponent(s.price||'')}', '${encodeURIComponent(s.expire_date||'')}', '${encodeURIComponent(s.bandwidth||'')}', '${encodeURIComponent(s.traffic_limit||'')}', '${s.is_hidden||'false'}', '${s.reset_day||'1'}', '${s.disk_quota_gb||''}')" class="btn action-btn action-main"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.8 2.8 0 1 1 4 4L8 20l-5 1 1-5Z"/></svg>编辑信息</button>
                     <button onclick="deleteServer('${s.id}', this)" class="btn action-btn action-delete"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13"/></svg>删除节点</button>
                 </div>
               </td>
@@ -1201,7 +1280,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
       <html lang="zh-CN">
       <head>
         <meta charset="UTF-8">
-        <title>${sys.admin_title}</title>
+        <title>${escapeHtml(sys.admin_title)}</title>
         ${FAVICON_LINK}
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>${themeStyles}</style>
@@ -1239,27 +1318,27 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
               <p class="form-hint setting-notice">自定义注入建议只覆盖主题变量（如 <code>--ui-bg</code>、<code>--ui-surface</code>、<code>--ui-text</code>、<code>--ui-accent</code>），不要改布局结构，升级后更不易错位；自定义 &lt;head&gt; / 底部 Script 仍可执行任意代码，请只填写自己信任的内容。</p>
               <div class="form-group" id="custom_css_group" style="display: ${currentThemeObj.has_custom_css || sys.theme === 'theme6' ? 'flex' : 'none'};">
                 <label>‍ 自定义 CSS 代码</label>
-                <textarea id="cfg_custom_css" rows="5" placeholder="body.theme6 { background: #000; } ...">${sys.custom_css || ''}</textarea>
+                <textarea id="cfg_custom_css" rows="5" placeholder="body.theme6 { background: #000; } ...">${escapeHtml(sys.custom_css || '')}</textarea>
               </div>
               <div class="form-group">
                 <label>‍ 自定义 &lt;head&gt; 注入 (引入字体/外部CSS等)</label>
-                <textarea id="cfg_custom_head" rows="3" placeholder="&lt;link rel='stylesheet' href='...'&gt;">${sys.custom_head || ''}</textarea>
+                <textarea id="cfg_custom_head" rows="3" placeholder="&lt;link rel='stylesheet' href='...'&gt;">${escapeHtml(sys.custom_head || '')}</textarea>
               </div>
               <div class="form-group">
                 <label>‍ 自定义底部 Script 注入 (可执行任意 JS, 接管页面渲染)</label>
-                <textarea id="cfg_custom_script" rows="4" placeholder="&lt;script&gt;console.log('Hello');&lt;/script&gt;">${sys.custom_script || ''}</textarea>
+                <textarea id="cfg_custom_script" rows="4" placeholder="&lt;script&gt;console.log('Hello');&lt;/script&gt;">${escapeHtml(sys.custom_script || '')}</textarea>
               </div>
               <div class="form-group">
                 <label> 自定义背景图片 (上传或填URL，作为工作区背景)</label>
                 <div style="display:flex; gap:8px;">
-                   <input type="text" id="cfg_custom_bg" value="${sys.custom_bg || ''}" placeholder="粘贴图片 URL 或 点击上传" style="flex:1;">
+                   <input type="text" id="cfg_custom_bg" value="${escapeHtml(sys.custom_bg || '')}" placeholder="粘贴图片 URL 或 点击上传" style="flex:1;">
                    <input type="file" id="bg_file" accept="image/*" style="display:none;" onchange="uploadBg(this)">
                    <button class="btn btn-gray" onclick="document.getElementById('bg_file').click()"> 本地上传</button>
                 </div>
-                <img id="bg_preview" src="${sys.custom_bg || ''}" style="max-height: 120px; margin-top: 10px; border-radius: 6px; box-shadow: 0 2px 5px rgba(0,0,0,0.2); display: ${sys.custom_bg ? 'block' : 'none'}; object-fit: cover;">
+                <img id="bg_preview" src="${escapeHtml(sys.custom_bg || '')}" style="max-height: 120px; margin-top: 10px; border-radius: 6px; box-shadow: 0 2px 5px rgba(0,0,0,0.2); display: ${sys.custom_bg ? 'block' : 'none'}; object-fit: cover;">
               </div>
               <div class="form-group">
-                <label for="cfg_site_title">前台看板标题</label> <input type="text" id="cfg_site_title" value="${sys.site_title}">
+                <label for="cfg_site_title">前台看板标题</label> <input type="text" id="cfg_site_title" value="${escapeHtml(sys.site_title)}">
               </div>
               <div class="form-group" style="grid-column:1/-1">
                 <label for="login_username">管理登录账号（保存到数据库）</label>
@@ -1270,7 +1349,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                 <small>修改后重新登录；探针密钥和终端 token 保持原值。</small>
               </div>
               <div class="form-group">
-                <label for="cfg_admin_title">后台标签栏名称</label> <input type="text" id="cfg_admin_title" value="${sys.admin_title}">
+                <label for="cfg_admin_title">后台标签栏名称</label> <input type="text" id="cfg_admin_title" value="${escapeHtml(sys.admin_title)}">
               </div>
               <div class="form-group">
                 <label for="cfg_report_interval">⏱ Agent 上报间隔 (秒)</label> <input type="number" id="cfg_report_interval" value="${sys.report_interval || '5'}" min="1" max="120" placeholder="默认 5 秒">
@@ -1320,7 +1399,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
               </div>
               <div class="form-group" id="popup_content_group" style="display: ${sys.enable_popup === 'true' ? 'block' : 'none'}; margin-top: 10px;">
                 <label> 弹窗显示内容 (支持 HTML)</label>
-                <textarea id="cfg_popup_content" rows="5" placeholder="<h3>公告</h3><p>自定义内容...</p>">${sys.popup_content || ''}</textarea>
+                <textarea id="cfg_popup_content" rows="5" placeholder="<h3>公告</h3><p>自定义内容...</p>">${escapeHtml(sys.popup_content || '')}</textarea>
               </div>
             </div>
             <div>
@@ -1341,7 +1420,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
               <hr style="margin: 15px 0; border: none; border-top: 1px dashed #ccc;">
               <label style="font-size: 14px; font-weight: 600; margin-bottom: 10px; display: block; color:var(--ui-text);"> 安全与路由控制</label>
               <div class="form-group" style="margin-bottom: 10px;">
-                <label for="cfg_admin_path">后台管理路径 (默认: /admin)</label> <input type="text" id="cfg_admin_path" value="${sys.admin_path}" placeholder="例如: /xiaok-panel">
+                <label for="cfg_admin_path">后台管理路径 (默认: /admin)</label> <input type="text" id="cfg_admin_path" value="${escapeHtml(sys.admin_path)}" placeholder="例如: /xiaok-panel">
               </div>
               <div class="checkbox-group">
                 <input type="checkbox" id="cfg_show_admin_btn" ${sys.show_admin_btn === 'true' ? 'checked' : ''}>
@@ -1349,7 +1428,7 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
               </div>
               <div class="form-group" style="margin-left: 0px; margin-top: -5px; margin-bottom: 5px;">
                 <label style="font-size: 12px;">资产货币展示单位 (默认：元)</label>
-                <input type="text" id="cfg_asset_currency" value="${sys.asset_currency || '元'}" style="width: 120px; padding: 6px;">
+                <input type="text" id="cfg_asset_currency" value="${escapeHtml(sys.asset_currency || '元')}" style="width: 120px; padding: 6px;">
               </div>
               <div class="form-group" id="ranking_api_group" style="display: block; margin-left: 0px; margin-top: 10px; margin-bottom: 15px;">
                 <label style="font-size: 14px; color:#10b981; font-weight: bold;"> 已通过 Gossip 加入排名</label>
@@ -1365,8 +1444,8 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
                   <option value="true" ${sys.tg_notify === 'true' ? 'selected' : ''}>开启告警与管理 (掉线自动推送)</option>
                 </select>
               </div>
-              <div class="form-group"><label for="cfg_tg_bot_token">Bot Token</label> <input type="text" id="cfg_tg_bot_token" value="${sys.tg_bot_token || ''}" placeholder="如: 12345678:ABCDEFG..."></div>
-              <div class="form-group"><label for="cfg_tg_chat_id">Chat ID</label> <input type="text" id="cfg_tg_chat_id" value="${sys.tg_chat_id || ''}" placeholder="如: 123456789"></div>
+              <div class="form-group"><label for="cfg_tg_bot_token">Bot Token</label> <input type="text" id="cfg_tg_bot_token" value="${escapeHtml(sys.tg_bot_token || '')}" placeholder="如: 12345678:ABCDEFG..."></div>
+              <div class="form-group"><label for="cfg_tg_chat_id">Chat ID</label> <input type="text" id="cfg_tg_chat_id" value="${escapeHtml(sys.tg_chat_id || '')}" placeholder="如: 123456789"></div>
 
               <hr style="margin: 20px 0; border: none; border-top: 1px dashed #ccc;">
               <label style="font-size: 14px; font-weight: 600; margin-bottom: 10px; display: block; color:var(--ui-text);"> 三网延迟测试节点选择 (动态下发更新)</label>
@@ -1588,6 +1667,8 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
             if (!win) location.href = url;
           }
           function openEditModal(id, name, group, price, expire, bw, traffic, isHidden, resetDay, diskQuota) {
+            const dec = (v) => { try { return decodeURIComponent(v || ''); } catch(e) { return v || ''; } };
+            name = dec(name); group = dec(group); price = dec(price); expire = dec(expire); bw = dec(bw); traffic = dec(traffic);
             document.getElementById('editId').value = id;
             document.getElementById('editName').value = name || '';
             document.getElementById('editHidden').value = isHidden === 'true' ? 'true' : 'false';
@@ -1674,21 +1755,12 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
     // ==========================================
     // 动态下发设置参数公共方法
     // ==========================================
-    const getAgentConfig = async () => {
-      let reportInterval = '5'; let pingCt = 'default'; let pingCu = 'default'; let pingCm = 'default';
-      try {
-        const res = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('report_interval', 'ping_node_ct', 'ping_node_cu', 'ping_node_cm')").all();
-        if (res && res.results) {
-           res.results.forEach(r => {
-              if (r.key === 'report_interval') reportInterval = r.value || '5';
-              if (r.key === 'ping_node_ct') pingCt = r.value || 'default';
-              if (r.key === 'ping_node_cu') pingCu = r.value || 'default';
-              if (r.key === 'ping_node_cm') pingCm = r.value || 'default';
-           });
-        }
-      } catch(e) {}
-      return { reportInterval, pingCt, pingCu, pingCm };
-    }
+    const getAgentConfig = async () => ({
+      reportInterval: sys.report_interval || '5',
+      pingCt: sys.ping_node_ct || 'default',
+      pingCu: sys.ping_node_cu || 'default',
+      pingCm: sys.ping_node_cm || 'default',
+    });
 
     // ==========================================
     // 基础 Base64 编码器 (用于绕过 WAF 明文扫描)
@@ -1709,6 +1781,9 @@ async function handleRequest(request, env, ctx, updateAttempt = 0) {
       const serverId = url.searchParams.get('id');
       const secret = url.searchParams.get('secret');
       if (!serverId || !secret) return new Response("Error: Missing id or secret params.", {status: 400});
+      if (!env.API_SECRET || !safeEqual(secret, env.API_SECRET)) return new Response('Unauthorized', { status: 401 });
+      const psNode = await env.DB.prepare('SELECT id FROM servers WHERE id = ?').bind(serverId).first();
+      if (!psNode) return new Response('Node not found', { status: 404 });
       const cfg = await getAgentConfig();
 
       let realPsScript = `[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
@@ -1945,14 +2020,22 @@ Invoke-Expression $script
     // ==========================================
     if (request.method === 'POST' && url.pathname === '/update') {
       try {
-        const data = await request.json();
-        const { id, secret, metrics } = data;
-
-        if (!env.API_SECRET || secret !== env.API_SECRET) return new Response('Unauthorized', { status: 401 });
+        const parsedUpdate = await readJsonBody(request, 262_144);
+        if (parsedUpdate.error) return new Response('Bad Request', { status: 400 });
+        const data = parsedUpdate.data;
+        const id = String(data.id || '');
+        if (!env.API_SECRET || !safeEqual(String(data.secret || ''), env.API_SECRET)) return new Response('Unauthorized', { status: 401 });
+        if (!id || id.length > 64) return new Response('Bad Request', { status: 400 });
+        const metrics = sanitizeMetrics(data.metrics);
+        data.sample_time = clampSampleTime(data.sample_time);
+        if (typeof data.sample_id === 'string') data.sample_id = data.sample_id.slice(0, 64);
 
         let countryCode = request.cf && request.cf.country ? request.cf.country : 'XX';
+        if (!/^[A-Z]{2}$/.test(countryCode)) countryCode = 'XX';
 
-        const serverExists = await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(id).first();
+        const serverExists = await env.DB.prepare(`SELECT id, last_updated, reset_day, net_rx, net_tx,
+          monthly_rx, monthly_tx, last_rx, last_tx, reset_month, history, traffic_state,
+          traffic_revision, agent_os FROM servers WHERE id = ?`).bind(id).first();
         if (!serverExists) return new Response('Server not found', { status: 404 });
 
         const nowTime = new Date();
@@ -1987,7 +2070,12 @@ Invoke-Expression $script
           `INTERVAL=${freq.interval}|CT=${sys.ping_node_ct || 'default'}|CU=${sys.ping_node_cu || 'default'}|CM=${sys.ping_node_cm || 'default'}|TIER=${freq.tier}`,
           { status: 200 }
         );
-        if (traffic.duplicate) return updateResponse();
+        if (traffic.duplicate) {
+          // 重复样本也刷新在线时间，避免重试期间被误判离线；只写一列。
+          ctx.waitUntil(env.DB.prepare('UPDATE servers SET last_updated = ? WHERE id = ?')
+            .bind(Date.now(), id).run().catch(() => {}));
+          return updateResponse();
+        }
         const nowMs = Date.now();
         const dt = (nowMs - (Number(serverExists.last_updated) || 0)) / 1000;
         const inSpeed = String(dt > 0.5 && dt < 3600 ? traffic.deltaRx / dt : 0);
@@ -1995,10 +2083,11 @@ Invoke-Expression $script
 
         let history = {};
         try { history = JSON.parse(serverExists.history || '{}'); } catch(e) {}
-        
+
         const lastHistTime = history.last_time || 0;
-        
-        if (nowMs - lastHistTime >= 300000 || !history.time) {
+        const appendHistory = nowMs - lastHistTime >= 300000 || !history.time;
+
+        if (appendHistory) {
             const maxPoints = 288; 
             const updateArr = (arr, val) => {
                 if (!Array.isArray(arr)) arr = [];
@@ -2030,7 +2119,7 @@ Invoke-Expression $script
             history.last_time = nowMs;
         }
 
-        const historyStr = JSON.stringify(history);
+        const historyStr = appendHistory ? JSON.stringify(history) : null;
         // 已认证上报决定实际环境；未识别的旧探针保留原类型，编辑资料不会覆盖它。
         const reportedOs = String(metrics.os || '');
         const detectedOs = metrics.metrics_scope === 'container' || metrics.agent_os === 'container' ? 'container'
@@ -2046,7 +2135,7 @@ Invoke-Expression $script
               os = ?, cpu_info = ?, arch = ?, boot_time = ?, ram_used = ?, swap_total = ?, 
               swap_used = ?, disk_total = ?, disk_used = ?, processes = ?, tcp_conn = ?, udp_conn = ?, 
               country = ?, ip_v4 = ?, ip_v6 = ?, ping_ct = ?, ping_cu = ?, ping_cm = ?, ping_bd = ?,
-              monthly_rx = ?, monthly_tx = ?, last_rx = ?, last_tx = ?, reset_month = ?, history = ?, virt = ?,
+              monthly_rx = ?, monthly_tx = ?, last_rx = ?, last_tx = ?, reset_month = ?, history = COALESCE(?, history), virt = ?,
               traffic_state = ?, agent_os = ?, traffic_revision = COALESCE(traffic_revision, 0) + 1
           WHERE id = ? AND COALESCE(traffic_revision, 0) = ?
         `).bind(
@@ -2078,10 +2167,25 @@ Invoke-Expression $script
       }
     }
 
+    // 大盘 ajax 片段 2 秒缓存：多访客 4 秒刷新不再每请求全量查库渲染。
+    if (request.method === 'GET' && url.pathname === '/' && url.searchParams.get('ajax') === '1'
+        && !url.searchParams.get('id') && String(sys.enable_popup) !== 'true') {
+      const cached = globalThis.__ajaxCache;
+      if (cached && Date.now() - cached.at < 2_000
+          && (String(sys.is_public) === 'true' || await checkAuth())) {
+        return new Response(cached.html, { headers: { 'Content-Type': 'text/html;charset=UTF-8', 'Cache-Control': 'no-store' } });
+      }
+    }
+
     // ==========================================
     // 大盘主程序、聚合渲染及 Gossip 路由分发
     // ==========================================
-    let { results } = await env.DB.prepare('SELECT * FROM servers').all();
+    let { results } = await env.DB.prepare(`SELECT id, name, cpu, ram, disk, load_avg, uptime, last_updated,
+      ram_total, ram_used, swap_total, swap_used, disk_total, disk_used, net_rx, net_tx,
+      net_in_speed, net_out_speed, os, cpu_info, arch, boot_time, processes, tcp_conn, udp_conn,
+      country, ip_v4, ip_v6, server_group, price, expire_date, bandwidth, traffic_limit,
+      ping_ct, ping_cu, ping_cm, ping_bd, monthly_rx, monthly_tx, virt, agent_os, is_hidden, disk_quota_gb
+      FROM servers`).all();
 
     const now = Date.now();
     const offlineThresMs = effectiveOfflineMs(sys);
@@ -2173,7 +2277,10 @@ Invoke-Expression $script
       const idParam = url.searchParams.get('id');
 
       if (idParam && !isAjax) {
-        const server = applyDiskQuota(await env.DB.prepare('SELECT * FROM servers WHERE id = ?').bind(idParam).first());
+        const server = applyDiskQuota(await env.DB.prepare(`SELECT id, name, cpu, ram, disk, load_avg, uptime, last_updated,
+          ram_total, ram_used, swap_total, swap_used, disk_total, disk_used, net_rx, net_tx,
+          net_in_speed, net_out_speed, os, cpu_info, arch, boot_time, processes, tcp_conn, udp_conn,
+          country, price, expire_date, virt, is_hidden, disk_quota_gb FROM servers WHERE id = ?`).bind(idParam).first());
         if (!server || server.is_hidden === 'true') return new Response('Server Not Found', { status: 404 });
         
         const detailFlagHtml = flagHtml(server.country);
@@ -2204,7 +2311,7 @@ Invoke-Expression $script
         <head>
           <meta charset="UTF-8">
           <meta name="viewport" content="width=device-width, initial-scale=1.0">
-          <title>${server.name} - ${sys.site_title}</title>
+          <title>${escapeHtml(server.name)} - ${escapeHtml(sys.site_title)}</title>
           ${FAVICON_LINK}
           ${sys.custom_head || ''}
           <style>${themeStyles}</style>
@@ -2219,17 +2326,17 @@ Invoke-Expression $script
             
             <div class="header-card" style="padding: 25px; border-radius: 12px; margin-bottom: 20px;">
               <div class="detail-title" title="${escapeHtml(server.name)}">
-                ${detailFlagHtml} <span class="detail-title-text">${server.name}</span> ${statusHtml}
+                ${detailFlagHtml} <span class="detail-title-text">${escapeHtml(server.name)}</span> ${statusHtml}
               </div>
               <div class="detail-facts">
-                <div><div class="stat-label">运行时间</div><div class="stat-val" id="d-uptime">${server.uptime || '-'}</div></div>
-                <div><div class="stat-label">架构</div><div class="stat-val" id="d-arch">${server.arch || '-'}</div></div>
-                <div><div class="stat-label">系统</div><div class="stat-val" id="d-os">${server.os || '-'}</div></div>
-                <div><div class="stat-label">虚拟化</div><div class="stat-val" id="d-virt">${server.virt || '-'}</div></div>
-                <div><div class="stat-label">Load</div><div class="stat-val" id="d-load">${server.load_avg || '-'}</div></div>
+                <div><div class="stat-label">运行时间</div><div class="stat-val" id="d-uptime">${escapeHtml(server.uptime || '-')}</div></div>
+                <div><div class="stat-label">架构</div><div class="stat-val" id="d-arch">${escapeHtml(server.arch || '-')}</div></div>
+                <div><div class="stat-label">系统</div><div class="stat-val" id="d-os">${escapeHtml(server.os || '-')}</div></div>
+                <div><div class="stat-label">虚拟化</div><div class="stat-val" id="d-virt">${escapeHtml(server.virt || '-')}</div></div>
+                <div><div class="stat-label">Load</div><div class="stat-val" id="d-load">${escapeHtml(server.load_avg || '-')}</div></div>
                 <div><div class="stat-label">上传 / 下载</div><div class="stat-val"><span data-tk="d:tx" data-tk-kind="bytes" data-tk-mode="mono" data-tk-val="${parseFloat(server.net_tx || 0)}">${formatBytes(server.net_tx)}</span> / <span data-tk="d:rx" data-tk-kind="bytes" data-tk-mode="mono" data-tk-val="${parseFloat(server.net_rx || 0)}">${formatBytes(server.net_rx)}</span></div></div>
-                <div><div class="stat-label">启动时间</div><div class="stat-val" id="d-boot">${server.boot_time || '-'}</div></div>
-                <div><div class="stat-label">CPU</div><div class="stat-val" id="d-cpuinfo">${server.cpu_info || '-'}</div></div>
+                <div><div class="stat-label">启动时间</div><div class="stat-val" id="d-boot">${escapeHtml(server.boot_time || '-')}</div></div>
+                <div><div class="stat-label">CPU</div><div class="stat-val" id="d-cpuinfo">${escapeHtml(server.cpu_info || '-')}</div></div>
                 ${assetFactsHtml}
               </div>
             </div>
@@ -2489,16 +2596,23 @@ Invoke-Expression $script
         sys.visits_today = vToday.toString();
         sys.visits_date = todayStr;
 
-        ctx.waitUntil(env.DB.prepare(`
+        globalThis.__pendingVisits = { vTotal, vToday, todayStr };
+        if (Date.now() - (globalThis.__visitsFlushAt || 0) > 60_000) {
+          globalThis.__visitsFlushAt = Date.now();
+          const pending = globalThis.__pendingVisits;
+          ctx.waitUntil(env.DB.prepare(`
             INSERT INTO settings (key, value) VALUES ('visits_total', ?), ('visits_today', ?), ('visits_date', ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
-        `).bind(vTotal.toString(), vToday.toString(), todayStr).run());
+          `).bind(pending.vTotal.toString(), pending.vToday.toString(), pending.todayStr).run().catch(() => {}));
+        }
 
         // ==========================================
         // 核心 Gossip 后台触发机制
         // ==========================================
         const runGossip = async () => {
            const nowMs = Date.now();
+           if (nowMs - (globalThis.__gossipAt || 0) < 600_000) return;
+           globalThis.__gossipAt = nowMs;
            await env.DB.prepare("DELETE FROM peers WHERE last_seen < ? AND last_seen > 0").bind(nowMs - 86400000).run();
 
            let seedList = sys.seed_nodes ? sys.seed_nodes.split(',').map(s => s.trim()).filter(s => s) : [defaultPeersStr];
@@ -2518,17 +2632,14 @@ Invoke-Expression $script
                known_peers: known_peers
            };
            
-           for (const peer of targetDomains) {
-               if (peer === myDomain) continue;
-               try {
-                   await fetch(`https://${peer}/api/gossip`, {
-                       method: 'POST',
-                       body: JSON.stringify(payload),
-                       headers: {'Content-Type': 'application/json'},
-                       cf: { cacheTtl: 0 }
-                   });
-               } catch(e) {} 
-           }
+           await Promise.allSettled(targetDomains
+             .filter((peer) => peer !== myDomain && /^[a-z0-9.-]+$/i.test(peer))
+             .map((peer) => fetchWithTimeout(`https://${peer}/api/gossip`, {
+               method: 'POST',
+               body: JSON.stringify(payload),
+               headers: { 'Content-Type': 'application/json' },
+               cf: { cacheTtl: 0 },
+             }, 5_000)));
            
            await env.DB.prepare(`
               INSERT INTO peers (domain, server_count, total_asset, version, last_seen) VALUES (?, ?, ?, ?, ?) 
@@ -2559,7 +2670,7 @@ Invoke-Expression $script
         cardContentHtml = '<div class="empty-state"><strong>暂无公开节点</strong>添加探针并完成首次上报后，节点会显示在这里。</div>';
       } else {
         for (const [grpName, grpServers] of Object.entries(groups)) {
-          cardContentHtml += `<div class="group-header">${grpName}</div><div class="grid-container">`;
+          cardContentHtml += `<div class="group-header">${escapeHtml(grpName)}</div><div class="grid-container">`;
           for (const server of grpServers) {
             const isOnline = (now - server.last_updated) < offlineThresMs;
             const statusColor = isOnline ? '#10b981' : '#ef4444'; 
@@ -2584,11 +2695,11 @@ Invoke-Expression $script
             
             const diffSec = Math.round((now - server.last_updated) / 1000);
             let upTimeFormat = (server.uptime || '-').replace('days', '天').replace('day', '天');
-            metaHtml += `<div class="card-meta" style="margin-top:2px;">在线: ${upTimeFormat} | 更新: <span data-ago="${server.last_updated}">${diffSec}s前</span></div>`;
+            metaHtml += `<div class="card-meta" style="margin-top:2px;">在线: ${escapeHtml(upTimeFormat)} | 更新: <span data-ago="${server.last_updated}">${diffSec}s前</span></div>`;
 
             let badgesHtml = '';
-            if (sys.show_bw === 'true' && server.bandwidth) badgesHtml += `<span class="badge badge-bw">${server.bandwidth}</span>`;
-            if (sys.show_tf === 'true' && server.traffic_limit) badgesHtml += `<span class="badge badge-tf">${server.traffic_limit}</span>`;
+            if (sys.show_bw === 'true' && server.bandwidth) badgesHtml += `<span class="badge badge-bw">${escapeHtml(server.bandwidth)}</span>`;
+            if (sys.show_tf === 'true' && server.traffic_limit) badgesHtml += `<span class="badge badge-tf">${escapeHtml(server.traffic_limit)}</span>`;
             if (server.ip_v4 === '1') badgesHtml += `<span class="badge badge-v4">IPv4</span>`;
             if (server.ip_v6 === '1') badgesHtml += `<span class="badge badge-v6">IPv6</span>`;
 
@@ -2611,7 +2722,7 @@ Invoke-Expression $script
                 <div class="card-left">
                   <div class="card-title">
                     <div class="status-dot" style="background:${statusColor};"></div>
-                    ${cardFlagHtml} <span class="card-title-text" title="${escapeHtml(server.name)}">${server.name}</span>
+                    ${cardFlagHtml} <span class="card-title-text" title="${escapeHtml(server.name)}">${escapeHtml(server.name)}</span>
                   </div>
                   <span class="status-label ${isOnline ? '' : 'offline'}">${isOnline ? '在线' : '离线 · 指标为最后一次上报'}</span>
                   ${metaHtml}
@@ -2623,7 +2734,7 @@ Invoke-Expression $script
                   <div class="stat-group">
                     <div class="stat-header"><span>CPU</span><span class="${cpu >= 90 ? 'ping-bad' : cpu >= 70 ? 'ping-warn' : ''}"><span data-tk="c:${server.id}:cpu" ${tkp}>${cpu}</span>%</span></div>
                     <div class="stat-bar-full"><div class="${barClass(cpu)}" data-tk-bar="c:${server.id}:cpu" ${tkp} style="width:${cpu}%;"></div></div>
-                    <div class="stat-subtext" title="${server.cpu_info || '-'}">${server.cpu_info || '-'}</div>
+                    <div class="stat-subtext" title="${escapeHtml(server.cpu_info || '-')}">${escapeHtml(server.cpu_info || '-')}</div>
                   </div>
                   
                   <div class="stat-group">
@@ -2639,7 +2750,7 @@ Invoke-Expression $script
                   </div>
                   
                   <div style="display: flex; justify-content: space-between; font-size: 11px; color: #888; margin-top: 2px;">
-                    <div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-right: 5px;" title="${server.os || '-'} | ${server.arch || '-'} | ${server.virt || '-'}">${server.os || '-'} | ${server.arch || '-'} | ${server.virt || '-'}</div>
+                    <div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-right: 5px;" title="${escapeHtml((server.os || '-') + ' | ' + (server.arch || '-') + ' | ' + (server.virt || '-'))}">${escapeHtml(server.os || '-')} | ${escapeHtml(server.arch || '-')} | ${escapeHtml(server.virt || '-')}</div>
                     <div style="white-space: nowrap; flex-shrink: 0;">TCP/UDP: <span data-tk="c:${server.id}:tcp" data-tk-kind="int" data-tk-val="${server.tcp_conn || '0'}">${server.tcp_conn || '0'}</span> / <span data-tk="c:${server.id}:udp" data-tk-kind="int" data-tk-val="${server.udp_conn || '0'}">${server.udp_conn || '0'}</span></div>
                   </div>
                   
@@ -2654,9 +2765,9 @@ Invoke-Expression $script
             tableBodyHtml += `
               <tr class="${isOnline ? '' : 'row-offline'}" onclick="window.location.href='/?id=${server.id}'" style="cursor:pointer;" data-id="${server.id}" data-country="${cCode}" data-state="${isOnline ? 'online' : 'offline'}" data-search="${escapeHtml(server.name + ' ' + grpName + ' ' + cCode)}" data-sort-state="${isOnline ? 1 : 0}" data-sort-name="${escapeHtml(server.name)}" data-sort-country="${cCode}" data-sort-os="${escapeHtml((server.os || '') + (server.arch || '') + (server.virt || ''))}" data-sort-cpu="${cpu}" data-sort-ram="${ram}" data-sort-disk="${disk}" data-sort-traffic="${rxBytes + txBytes}" data-sort-nin="${netInSpeedRaw}" data-sort-nout="${netOutSpeedRaw}" data-sort-updated="${server.last_updated || 0}">
                 <td style="text-align:center;"><span class="status-label ${isOnline ? '' : 'offline'}"><i class="status-dot" style="background:${statusColor}"></i>${isOnline ? '在线' : '离线'}</span></td>
-                <td class="cell-name" title="${escapeHtml(server.name)}"><a href="/?id=${server.id}"><b>${server.name}</b></a></td>
+                <td class="cell-name" title="${escapeHtml(server.name)}"><a href="/?id=${server.id}"><b>${escapeHtml(server.name)}</b></a></td>
                 <td>${cardFlagHtml}</td>
-                <td class="cell-os" title="${escapeHtml((server.os || '-') + ' / ' + (server.arch || '-') + ' / ' + (server.virt || '-'))}"><span class="os-text">${server.os || '-'} / ${server.arch || '-'} / ${server.virt || '-'}</span></td>
+                <td class="cell-os" title="${escapeHtml((server.os || '-') + ' / ' + (server.arch || '-') + ' / ' + (server.virt || '-'))}"><span class="os-text">${escapeHtml(server.os || '-')} / ${escapeHtml(server.arch || '-')} / ${escapeHtml(server.virt || '-')}</span></td>
                 <td style="min-width:100px;">
                   <div style="display:flex; align-items:center; gap:8px;">
                     <div class="stat-bar" style="width:50px; margin:0;"><div class="${barClass(cpu)}" data-tk-bar="c:${server.id}:cpu" ${tkp} style="width:${cpu}%;"></div></div>
@@ -2691,7 +2802,7 @@ Invoke-Expression $script
       <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>${sys.site_title}</title>
+        <title>${escapeHtml(sys.site_title)}</title>
         ${FAVICON_LINK}
         <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin=""/>
         <script id="map-data" type="application/json">${JSON.stringify(countryStats)}</script>
@@ -2704,7 +2815,7 @@ Invoke-Expression $script
         <main class="workspace-top" id="workspace"><div class="container" id="app-container">
           
           <div class="header" style="flex-wrap: wrap; gap: 15px;">
-            <div><h1>${sys.site_title}</h1><p class="section-caption">掌握节点状态，快速定位资源与网络异常。</p></div>
+            <div><h1>${escapeHtml(sys.site_title)}</h1><p class="section-caption">掌握节点状态，快速定位资源与网络异常。</p></div>
             
             <div class="header-actions">
               <div class="view-controls">
@@ -3153,6 +3264,7 @@ Invoke-Expression $script
       </body>
       </html>`;
 
+      if (isAjax && String(sys.enable_popup) !== 'true') globalThis.__ajaxCache = { at: Date.now(), html };
       return new Response(html, { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
     }
 
@@ -3160,6 +3272,13 @@ Invoke-Expression $script
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    // Cron 每分钟离线检查：全部节点离线时没有上报触发，也能告警。
+    ctx.waitUntil(handleRequest(
+      new Request('https://internal/api/internal/offline-check', { method: 'POST' }),
+      env, ctx, 0, true,
+    ).catch(() => {}));
+  },
   async fetch(request, env, ctx) {
     try {
       return await handleRequest(request, env, ctx);

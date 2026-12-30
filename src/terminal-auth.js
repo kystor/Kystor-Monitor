@@ -47,6 +47,13 @@ export async function deriveInstallToken(env, nodeId, epoch = 0) {
   return b64urlEncodeBytes(bytes).slice(0, 32);
 }
 
+// Telegram webhook 校验密钥：由通信密钥派生，setWebhook 时以 secret_token 下发，
+// 回调时校验 X-Telegram-Bot-Api-Secret-Token 头，chat_id 不再是唯一凭据。
+export async function deriveTelegramSecret(env) {
+  const bytes = await hmacBytes(env.API_SECRET, 'tg-webhook.v1');
+  return b64urlEncodeBytes(bytes).slice(0, 48);
+}
+
 export function safeEqual(a, b) {
   const left = String(a || '');
   const right = String(b || '');

@@ -97,8 +97,11 @@ export async function authenticate(request, identity) {
   const candidates = [new TextDecoder().decode(bytes), Array.from(bytes, b => String.fromCharCode(b)).join('')];
   for (const text of new Set(candidates)) {
     const colon = text.indexOf(':');
-    if (colon < 0 || !safeEqual(text.slice(0, colon), identity.admin.username)) continue;
-    if (await verifyPassword(identity.admin, text.slice(colon + 1))) {
+    if (colon < 0) continue;
+    // 用户名不对也照常跑 PBKDF2，避免用响应时间区分账号是否存在。
+    const userOk = safeEqual(text.slice(0, colon), identity.admin.username);
+    const passOk = await verifyPassword(identity.admin, text.slice(colon + 1));
+    if (userOk && passOk) {
       if (verifiedBasic.size >= 128) verifiedBasic.delete(verifiedBasic.keys().next().value);
       verifiedBasic.set(cacheKey, Date.now() + 60_000);
       return true;
