@@ -7,6 +7,7 @@ function harness(fetchImpl = async () => ({ ok: true, status: 200, json: async (
   const elements = new Map();
   const timers = new Map();
   const sockets = [];
+  let confirmCalls = 0;
   let now = 100000;
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, {
@@ -22,7 +23,7 @@ function harness(fetchImpl = async () => ({ ok: true, status: 200, json: async (
     location: { href: 'https://test/terminal' }, URL, TextEncoder, Uint8Array, DataView, AbortController,
     Date: class extends Date { static now() { return now; } },
     localStorage: { getItem() { return null; }, setItem() {} },
-    confirm: () => true, fetch: fetchImpl,
+    confirm: () => { confirmCalls++; return true; }, fetch: fetchImpl,
     setTimeout(fn, ms) { const key = {}; timers.set(key, { fn, ms }); return key; },
     clearTimeout(key) { timers.delete(key); },
     setInterval(fn, ms) { const key = {}; timers.set(key, { fn, ms, interval: true }); return key; },
@@ -33,7 +34,7 @@ function harness(fetchImpl = async () => ({ ok: true, status: 200, json: async (
       close() { this.readyState = 3; if (this.onclose) this.onclose(); }
     },
   });
-  const exports = 'globalThis.api = { handleControl, handleFrame, attachSocket, assignSession, sendBinary, doSend, reattach, startSession, sendMultiline, outputSnapshot, copyOutput, showOutput, copyTerminalSelection, copyLink, requestSession,'
+  const exports = 'globalThis.api = { handleControl, handleFrame, attachSocket, assignSession, sendBinary, doSend, sendLine, reattach, startSession, sendMultiline, outputSnapshot, copyOutput, showOutput, copyTerminalSelection, copyLink, requestSession,'
     + 'setup: function(t) { term = t; }, stop: function() { intentionalClose = true; },'
     + 'state: function() { return { sessionId, lastAck, terminalReady, connecting, intentionalClose, reconnectTimer, reconnectCountdownTimer, reconnectReason }; } };';
   vm.runInContext(TERMINAL_CLIENT_JS.replace("  if (document.readyState === 'loading')", exports + "\n  if (document.readyState === 'loading')"), context);
@@ -51,7 +52,7 @@ function harness(fetchImpl = async () => ({ ok: true, status: 200, json: async (
     entry[1].fn();
   };
   const open = () => { const ws = sockets.at(-1); ws.readyState = 1; ws.onopen(); return ws; };
-  return { api, term, element, timers, sockets, fire, fireInterval, open, context, advance(ms) { now += ms; } };
+  return { api, term, element, timers, sockets, fire, fireInterval, open, context, confirmCalls: () => confirmCalls, advance(ms) { now += ms; } };
 }
 
 test('输出快照拼接软换行并保留缩进、中文和命令中的空格', () => {
@@ -257,6 +258,20 @@ test('创建请求期间关闭页面意图已生效时，清理迟到创建的�
   await settle();
   assert.equal(h.sockets.length, 0);
   assert.deepEqual(calls, ['/api/term/session', '/api/term/close']);
+});
+
+test('多行和危险命令不再弹窗确认，直接发送', () => {
+  const h = harness();
+  h.api.attachSocket('wss://test/ws');
+  const ws = h.open();
+  h.api.handleControl({ type: 'ready' });
+  h.api.sendLine('echo one\necho two');
+  h.fire(80);
+  h.api.sendLine('rm -rf /tmp/example');
+  const sent = ws.sent.filter((x) => typeof x !== 'string').map((x) => new TextDecoder().decode(x));
+  assert.deepEqual(sent, ['echo one\r', 'echo two\r', 'rm -rf /tmp/example\r']);
+  assert.equal(h.confirmCalls(), 0);
+  assert.equal(h.element('modal-title').textContent, '');
 });
 
 test('批量命令遇到连接切换立即停止，将剩余命令保留在输入框', () => {

@@ -754,7 +754,6 @@ export const TERMINAL_CLIENT_JS = String.raw`
   function doSend(cmd) {
     if (!cmd || !cmd.trim()) return;
     if (/\r?\n/.test(cmd)) {
-      if (!confirm('检测到 ' + cmd.split(/\r?\n/).filter(Boolean).length + ' 行命令，将逐行执行，是否继续？')) return;
       if (!sendMultiline(cmd)) return;
     } else {
       if (!sendBinary(new TextEncoder().encode(cmd + '\r'))) return;
@@ -768,16 +767,6 @@ export const TERMINAL_CLIENT_JS = String.raw`
   function sendLine(cmd) {
     // 空回车也要发给 shell：脚本「按回车继续」、交互菜单确认都靠它。
     if (!cmd || !cmd.trim()) { sendBinary(new TextEncoder().encode('\r')); return; }
-    if (isDangerous(cmd)) {
-      showModal(
-        '危险命令确认',
-        '目标节点：' + (cfg.nodeName || NODE_ID) + '。该命令可能造成数据丢失或服务中断，请确认。',
-        cmd,
-        '仍要执行',
-        function () { closeModal(); doSend(cmd); }
-      );
-      return;
-    }
     doSend(cmd);
   }
 
